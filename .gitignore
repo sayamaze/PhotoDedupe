@@ -1,0 +1,16 @@
+# Gradle & build outputs
+.gradle/
+build/
+app/build/
+
+# Local environment config (contains local SDK path)
+local.properties
+
+# IDE files
+.idea/
+*.iml
+.vscode/
+
+# OS files
+.DS_Store
+Thumbs.db

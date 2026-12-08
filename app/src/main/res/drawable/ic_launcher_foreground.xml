@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 后方重叠照片卡片 -->
+    <path
+        android:fillColor="#B2DFDB"
+        android:pathData="M30,26 L66,26 A6,6 0 0,1 72,32 L72,68 A6,6 0 0,1 66,74 L30,74 A6,6 0 0,1 24,68 L24,32 A6,6 0 0,1 30,26 Z" />
+    <!-- 前方主照片卡片 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M38,34 L76,34 A6,6 0 0,1 82,40 L82,76 A6,6 0 0,1 76,82 L38,82 A6,6 0 0,1 32,76 L32,40 A6,6 0 0,1 38,34 Z" />
+    <!-- 山峰图形 -->
+    <path
+        android:fillColor="#0D6E6E"
+        android:pathData="M38,72 L50,55 L60,67 L66,60 L76,72 Z" />
+    <!-- 太阳圆点 -->
+    <path
+        android:fillColor="#FF8A65"
+        android:pathData="M67,46 A4.5,4.5 0 1,0 67,55 A4.5,4.5 0 1,0 67,46 Z" />
+</vector>
