@@ -73,10 +73,11 @@ fun PhotoHighResImage(
     repository: MediaStorePhotoRepository,
     contentUri: String,
     contentDescription: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isVideo: Boolean = false
 ) {
-    val loadState by produceState<LoadResult>(initialValue = LoadResult.Loading, key1 = contentUri) {
-        val bmp = repository.loadPreviewBitmap(contentUri, maxDimensionPx = 2048)
+    val loadState by produceState<LoadResult>(initialValue = LoadResult.Loading, key1 = contentUri, key2 = isVideo) {
+        val bmp = repository.loadPreviewBitmap(contentUri, isVideo = isVideo, maxDimensionPx = 2048)
             ?: repository.loadThumbnail(contentUri, 512)
         value = if (bmp != null) {
             LoadResult.Success(bmp.asImageBitmap())

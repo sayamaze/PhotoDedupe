@@ -50,10 +50,23 @@ class MainActivity : ComponentActivity() {
                     viewModel.updatePermissionState(checkMediaPermissionState())
                 }
 
+                val renameWriteLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.StartIntentSenderForResult()
+                ) { result ->
+                    viewModel.onSuffixRenameWriteResult(result.resultCode == Activity.RESULT_OK)
+                }
+
                 val deleteRequestLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.StartIntentSenderForResult()
                 ) { result ->
-                    viewModel.onSystemDeleteResult(result.resultCode == Activity.RESULT_OK)
+                    viewModel.onSystemDeleteResult(
+                        granted = result.resultCode == Activity.RESULT_OK,
+                        onRenameWriteRequestReady = { writeSender ->
+                            renameWriteLauncher.launch(
+                                IntentSenderRequest.Builder(writeSender).build()
+                            )
+                        }
+                    )
                 }
 
                 DisposableEffect(lifecycleOwner) {
@@ -69,19 +82,32 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                var askedMediaLocation by remember { mutableStateOf(false) }
-                LaunchedEffect(uiState.permissionState) {
-                    if (!askedMediaLocation &&
+                var askedSupplementalPerms by remember { mutableStateOf(false) }
+                LaunchedEffect(uiState.permissionState, uiState.includeVideos) {
+                    if (!askedSupplementalPerms &&
                         (uiState.permissionState == PermissionAccessState.FULL_ACCESS ||
                             uiState.permissionState == PermissionAccessState.PARTIAL_ACCESS)
                     ) {
-                        val hasLocationPerm = ContextCompat.checkSelfPermission(
-                            this@MainActivity,
-                            Manifest.permission.ACCESS_MEDIA_LOCATION
-                        ) == PackageManager.PERMISSION_GRANTED
-                        if (!hasLocationPerm) {
-                            askedMediaLocation = true
-                            permissionLauncher.launch(arrayOf(Manifest.permission.ACCESS_MEDIA_LOCATION))
+                        val missing = buildList {
+                            if (ContextCompat.checkSelfPermission(
+                                    this@MainActivity,
+                                    Manifest.permission.ACCESS_MEDIA_LOCATION
+                                ) != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                add(Manifest.permission.ACCESS_MEDIA_LOCATION)
+                            }
+                            if (uiState.includeVideos &&
+                                ContextCompat.checkSelfPermission(
+                                    this@MainActivity,
+                                    Manifest.permission.READ_MEDIA_VIDEO
+                                ) != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                add(Manifest.permission.READ_MEDIA_VIDEO)
+                            }
+                        }
+                        if (missing.isNotEmpty()) {
+                            askedSupplementalPerms = true
+                            permissionLauncher.launch(missing.toTypedArray())
                         }
                     }
                 }
@@ -90,12 +116,14 @@ class MainActivity : ComponentActivity() {
                     val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                         arrayOf(
                             Manifest.permission.READ_MEDIA_IMAGES,
+                            Manifest.permission.READ_MEDIA_VIDEO,
                             Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
                             Manifest.permission.ACCESS_MEDIA_LOCATION
                         )
                     } else {
                         arrayOf(
                             Manifest.permission.READ_MEDIA_IMAGES,
+                            Manifest.permission.READ_MEDIA_VIDEO,
                             Manifest.permission.ACCESS_MEDIA_LOCATION
                         )
                     }
@@ -118,8 +146,9 @@ class MainActivity : ComponentActivity() {
                     onOpenSystemSettings = openAppSettings,
                     onStartScan = viewModel::startScan,
                     onCancelScan = viewModel::cancelScan,
-                    onApplySmartSelection = viewModel::applySmartSelection,
-                    onClearSelection = viewModel::clearSelection,
+                    onToggleCompressedDuplicates = viewModel::setIncludeCompressedDuplicates,
+                    onToggleIncludeVideos = viewModel::setIncludeVideos,
+                    onClearAllSelection = viewModel::clearAllSelection,
                     onTogglePhotoSelection = viewModel::togglePhotoSelection,
                     onKeepOnlyThis = viewModel::keepOnlyThisPhoto,
                     onSelectGroup = viewModel::selectGroupForDetail,
@@ -130,9 +159,9 @@ class MainActivity : ComponentActivity() {
                     onRestoreTrashEntries = viewModel::restoreTrashEntries,
                     onDeleteTrashEntries = viewModel::permanentlyDeleteTrashEntries,
                     onToggleClusterExpanded = viewModel::toggleClusterExpanded,
-                    onApplyClusterRule = viewModel::applyClusterRetentionRule,
+                    onApplyClusterConfig = viewModel::applyClusterConfig,
+                    onApplyGlobalConfig = viewModel::applyGlobalConfig,
                     onClearClusterSelection = viewModel::clearClusterSelection,
-                    onChangeKeepStrategy = viewModel::changeKeepStrategy,
                     onChangeSortOrder = viewModel::changeSortOrder,
                     onToggleMoveToTrash = viewModel::setMoveToTrash,
                     onRequestDelete = viewModel::requestDeleteConfirmation,

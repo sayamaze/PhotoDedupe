@@ -1,6 +1,9 @@
 package com.photodedupe.app.ui.components
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -29,6 +32,7 @@ import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material3.Button
@@ -54,6 +58,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -81,6 +86,7 @@ fun PhotoPreviewDialog(
     val initialIndex = group.items.indexOfFirst { it.id == initialPhotoId }.coerceAtLeast(0)
     val pagerState = rememberPagerState(initialPage = initialIndex, pageCount = { group.items.size })
     val coroutineScope = rememberCoroutineScope()
+    val context = LocalContext.current
     val currentPhoto = group.items[pagerState.currentPage]
     val isMarkedForDeletion = currentPhoto.id in selectedForDeletionIds
     val isRecommendedKeep = currentPhoto.id == group.recommendedKeepId
@@ -137,7 +143,6 @@ fun PhotoPreviewDialog(
                             )
                         }
                         .pointerInput(photo.id) {
-                            // 仅在双指缩放或已放大状态消费手势；未放大时单指左右滑动完全交由 HorizontalPager 切换图片
                             awaitEachGesture {
                                 awaitFirstDown(requireUnconsumed = false)
                                 do {
@@ -173,6 +178,7 @@ fun PhotoPreviewDialog(
                         repository = repository,
                         contentUri = photo.contentUri,
                         contentDescription = photo.displayName,
+                        isVideo = photo.isVideo,
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
@@ -182,10 +188,49 @@ fun PhotoPreviewDialog(
                                 translationY = offset.y
                             }
                     )
+
+                    if (photo.isVideo) {
+                        Surface(
+                            shape = RoundedCornerShape(28.dp),
+                            color = Color.Black.copy(alpha = 0.6f),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(28.dp))
+                                .clickable {
+                                    runCatching {
+                                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                                            setDataAndType(
+                                                Uri.parse(photo.contentUri),
+                                                photo.mimeType.ifBlank { "video/*" }
+                                            )
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(intent)
+                                    }
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.PlayArrow,
+                                    contentDescription = "播放视频",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (photo.durationText.isNotBlank()) "播放视频 · ${photo.durationText}" else "播放视频",
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
-            // 左右快捷切换按钮（多图时显示，与滑动切换互补）
             if (group.items.size > 1 && pagerState.currentPage > 0) {
                 Surface(
                     modifier = Modifier
@@ -235,26 +280,26 @@ fun PhotoPreviewDialog(
                 }
             }
 
-            // 顶部栏
+            // 顶部极简透明栏（无技术哈希噪声）
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.TopCenter)
-                    .background(Color.Black.copy(alpha = 0.58f))
+                    .background(Color.Black.copy(alpha = 0.55f))
                     .statusBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "同组对比 · 第 ${pagerState.currentPage + 1} / ${group.items.size} 张（左右滑动切换）",
+                        text = "${pagerState.currentPage + 1} / ${group.items.size} · ${group.matchKind.label}",
                         color = Color.White,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "SHA-256: ${group.shortHash}… · 单张 ${formatBytes(group.fileSizeBytes)}",
+                        text = "${currentPhoto.simplifiedAlbumName} · ${currentPhoto.resolutionText} · ${formatBytes(currentPhoto.sizeBytes)}",
                         color = Color.White.copy(alpha = 0.78f),
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -268,19 +313,19 @@ fun PhotoPreviewDialog(
                 }
             }
 
-            // 底部文件详情与操作栏
+            // 底部 Apple 深色半透明详情面板
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.BottomCenter),
-                color = Color(0xE6141A1A),
-                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
+                color = Color(0xEB1C1C1E),
+                shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .navigationBarsPadding()
-                        .padding(16.dp)
+                        .padding(18.dp)
                 ) {
                     if (group.items.size > 1) {
                         Row(
@@ -294,7 +339,7 @@ fun PhotoPreviewDialog(
                                 Box(
                                     modifier = Modifier
                                         .padding(horizontal = 3.dp)
-                                        .size(if (active) 8.dp else 6.dp)
+                                        .size(if (active) 7.dp else 5.dp)
                                         .clip(CircleShape)
                                         .background(
                                             if (active) MaterialTheme.colorScheme.primary
@@ -320,21 +365,21 @@ fun PhotoPreviewDialog(
                         )
                         if (isRecommendedKeep) {
                             Surface(
-                                shape = RoundedCornerShape(6.dp),
+                                shape = RoundedCornerShape(8.dp),
                                 color = MaterialTheme.colorScheme.primary
                             ) {
                                 Text(
-                                    text = "建议保留",
-                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    text = "保留",
+                                    color = Color.White,
                                     style = MaterialTheme.typography.labelSmall,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                                 )
                             }
                         }
                         if (currentPhoto.hasLocation) {
                             Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = Color(0xFF0288D1)
+                                shape = RoundedCornerShape(8.dp),
+                                color = Color(0xFF0A84FF).copy(alpha = 0.25f)
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -343,13 +388,13 @@ fun PhotoPreviewDialog(
                                     Icon(
                                         imageVector = Icons.Filled.LocationOn,
                                         contentDescription = null,
-                                        tint = Color.White,
+                                        tint = Color(0xFF64D2FF),
                                         modifier = Modifier.size(12.dp)
                                     )
                                     Spacer(modifier = Modifier.width(2.dp))
                                     Text(
                                         text = "有地点",
-                                        color = Color.White,
+                                        color = Color(0xFF64D2FF),
                                         style = MaterialTheme.typography.labelSmall
                                     )
                                 }
@@ -357,17 +402,22 @@ fun PhotoPreviewDialog(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(4.dp))
+                    Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "位置：${currentPhoto.relativePath.ifBlank { currentPhoto.bucketName }}",
-                        color = Color.White.copy(alpha = 0.85f),
+                        text = "相册：${currentPhoto.simplifiedAlbumName}（${currentPhoto.normalizedFolder}）",
+                        color = Color.White.copy(alpha = 0.8f),
                         style = MaterialTheme.typography.bodySmall,
-                        maxLines = 2,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Spacer(modifier = Modifier.height(2.dp))
+                    val timeLabel = if (currentPhoto.hasValidExifTimestamp) {
+                        "原始拍摄时间：${formatDateTime(currentPhoto.exifDateTimeMillis!!)} (EXIF)"
+                    } else {
+                        "系统记录时间：${formatDateTime(currentPhoto.effectiveTimestampMillis)}"
+                    }
                     Text(
-                        text = "尺寸：${currentPhoto.resolutionText} · 时间：${formatDateTime(currentPhoto.effectiveTimestampMillis)}",
+                        text = timeLabel,
                         color = Color.White.copy(alpha = 0.72f),
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -378,35 +428,39 @@ fun PhotoPreviewDialog(
                                 add(
                                     String.format(
                                         Locale.US,
-                                        "地点坐标：%.4f°, %.4f°",
+                                        "坐标 %.4f°, %.4f°",
                                         currentPhoto.latitude,
                                         currentPhoto.longitude
                                     )
                                 )
                             }
                             if (!currentPhoto.cameraModel.isNullOrBlank()) {
-                                add("设备：${currentPhoto.cameraModel}")
+                                add(currentPhoto.cameraModel)
                             }
                         }
                         Text(
                             text = metaParts.joinToString(" · "),
-                            color = Color(0xFF81D4FA),
+                            color = Color(0xFF64D2FF),
                             style = MaterialTheme.typography.bodySmall
                         )
                     }
 
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(14.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         FilledTonalButton(
                             onClick = { onKeepOnlyThis(currentPhoto.id) },
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(46.dp),
+                            shape = RoundedCornerShape(14.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Outlined.Shield,
-                                contentDescription = null
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("仅保留此张")
@@ -414,7 +468,10 @@ fun PhotoPreviewDialog(
 
                         Button(
                             onClick = { onToggleSelection(currentPhoto.id) },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(46.dp),
+                            shape = RoundedCornerShape(14.dp),
                             colors = if (isMarkedForDeletion) {
                                 ButtonDefaults.buttonColors(
                                     containerColor = MaterialTheme.colorScheme.error
@@ -429,10 +486,11 @@ fun PhotoPreviewDialog(
                                 } else {
                                     Icons.Outlined.RadioButtonUnchecked
                                 },
-                                contentDescription = null
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (isMarkedForDeletion) "已标记清理" else "标记为清理")
+                            Text(if (isMarkedForDeletion) "已标记清理" else "标记清理")
                         }
                     }
                 }

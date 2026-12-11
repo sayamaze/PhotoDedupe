@@ -1,13 +1,13 @@
 package com.photodedupe.app.ui
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,33 +31,27 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.LocationOn
-import androidx.compose.material.icons.outlined.AutoFixHigh
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.ClearAll
 import androidx.compose.material.icons.outlined.DeleteForever
 import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.PhotoLibrary
-import androidx.compose.material.icons.outlined.PlayArrow
-import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.RestoreFromTrash
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.WarningAmber
-import androidx.compose.material.icons.outlined.ZoomIn
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -93,16 +87,18 @@ import androidx.compose.ui.unit.dp
 import com.photodedupe.app.data.AppTrashManager
 import com.photodedupe.app.data.MediaStorePhotoRepository
 import com.photodedupe.app.data.TrashedPhotoEntry
-import com.photodedupe.app.model.ClusterRetentionRule
 import com.photodedupe.app.model.DuplicateGroup
+import com.photodedupe.app.model.DuplicateMatchKind
 import com.photodedupe.app.model.FolderClusterSection
 import com.photodedupe.app.model.GroupSortOrder
-import com.photodedupe.app.model.KeepStrategy
+import com.photodedupe.app.model.NamingTier
 import com.photodedupe.app.model.PhotoItem
+import com.photodedupe.app.model.RetentionPipelineConfig
 import com.photodedupe.app.model.ScanPhase
 import com.photodedupe.app.model.ScanProgress
 import com.photodedupe.app.ui.components.PhotoPreviewDialog
 import com.photodedupe.app.ui.components.PhotoThumbnailImage
+import com.photodedupe.app.ui.components.RetentionRuleBottomSheet
 import com.photodedupe.app.ui.components.TrashBinDialog
 import com.photodedupe.app.ui.components.formatDateTime
 
@@ -116,8 +112,9 @@ fun PhotoDedupeApp(
     onOpenSystemSettings: () -> Unit,
     onStartScan: () -> Unit,
     onCancelScan: () -> Unit,
-    onApplySmartSelection: () -> Unit,
-    onClearSelection: () -> Unit,
+    onToggleCompressedDuplicates: (Boolean) -> Unit,
+    onToggleIncludeVideos: (Boolean) -> Unit,
+    onClearAllSelection: () -> Unit,
     onTogglePhotoSelection: (String, Long) -> Unit,
     onKeepOnlyThis: (String, Long) -> Unit,
     onSelectGroup: (String) -> Unit,
@@ -128,9 +125,9 @@ fun PhotoDedupeApp(
     onRestoreTrashEntries: (List<TrashedPhotoEntry>) -> Unit,
     onDeleteTrashEntries: (List<TrashedPhotoEntry>) -> Unit,
     onToggleClusterExpanded: (String) -> Unit,
-    onApplyClusterRule: (String, ClusterRetentionRule, Boolean) -> Unit,
+    onApplyClusterConfig: (String, RetentionPipelineConfig) -> Unit,
+    onApplyGlobalConfig: (RetentionPipelineConfig, Boolean) -> Unit,
     onClearClusterSelection: (String) -> Unit,
-    onChangeKeepStrategy: (KeepStrategy) -> Unit,
     onChangeSortOrder: (GroupSortOrder) -> Unit,
     onToggleMoveToTrash: (Boolean) -> Unit,
     onRequestDelete: () -> Unit,
@@ -140,8 +137,9 @@ fun PhotoDedupeApp(
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     var showSettingsDialog by remember { mutableStateOf(false) }
-    var activeClusterForRulePicker by remember { mutableStateOf<FolderClusterSection?>(null) }
-    val folderClusters = remember(state.groups, state.clusterRuleLabels) { state.folderClusters }
+    var showGlobalRuleSheet by remember { mutableStateOf(false) }
+    var activeClusterForRuleSheet by remember { mutableStateOf<FolderClusterSection?>(null) }
+    val folderClusters = remember(state.groups, state.clusterConfigs) { state.folderClusters }
 
     LaunchedEffect(state.bannerMessage) {
         val message = state.bannerMessage ?: return@LaunchedEffect
@@ -150,29 +148,24 @@ fun PhotoDedupeApp(
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text(
-                            text = "重复照片清理",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "基于 SHA-256 精确查重 · 100% 本地安全",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text(
+                        text = "重复照片",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
                 },
                 actions = {
                     IconButton(onClick = onOpenTrashBin) {
                         BadgedBox(
                             badge = {
                                 if (state.trashEntries.isNotEmpty()) {
-                                    Badge {
+                                    Badge(containerColor = MaterialTheme.colorScheme.error) {
                                         Text(
                                             text = if (state.trashEntries.size > 99) "99+" else "${state.trashEntries.size}"
                                         )
@@ -182,7 +175,8 @@ fun PhotoDedupeApp(
                         ) {
                             Icon(
                                 imageVector = Icons.Outlined.RestoreFromTrash,
-                                contentDescription = "应用回收站"
+                                contentDescription = "回收站",
+                                tint = MaterialTheme.colorScheme.onBackground
                             )
                         }
                     }
@@ -193,27 +187,30 @@ fun PhotoDedupeApp(
                         IconButton(onClick = onStartScan) {
                             Icon(
                                 imageVector = Icons.Outlined.Refresh,
-                                contentDescription = "重新扫描"
+                                contentDescription = "重新扫描",
+                                tint = MaterialTheme.colorScheme.onBackground
                             )
                         }
                     }
                     IconButton(onClick = { showSettingsDialog = true }) {
                         Icon(
-                            imageVector = Icons.Outlined.Tune,
-                            contentDescription = "清理策略与设置"
+                            imageVector = Icons.Outlined.Settings,
+                            contentDescription = "设置",
+                            tint = MaterialTheme.colorScheme.onBackground
                         )
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface
+                    containerColor = MaterialTheme.colorScheme.background
                 )
             )
         },
         bottomBar = {
-            if (state.groups.isNotEmpty() && !state.scanProgress.isScanning) {
+            if (state.selectedDeletionCount > 0 && !state.scanProgress.isScanning) {
                 CleanupBottomBar(
                     selectedCount = state.selectedDeletionCount,
                     selectedBytes = state.selectedDeletionBytes,
+                    pendingRenameCount = state.pendingSuffixRenameCount,
                     moveToTrash = state.moveToTrash,
                     isBusy = state.isTrashOperationBusy,
                     onCleanupClick = onRequestDelete
@@ -245,16 +242,17 @@ fun PhotoDedupeApp(
                     onOpenSystemSettings = onOpenSystemSettings,
                     onStartScan = onStartScan,
                     onCancelScan = onCancelScan,
-                    onApplySmartSelection = onApplySmartSelection,
-                    onClearSelection = onClearSelection,
+                    onToggleCompressedDuplicates = onToggleCompressedDuplicates,
+                    onToggleIncludeVideos = onToggleIncludeVideos,
+                    onOpenGlobalRuleSheet = { showGlobalRuleSheet = true },
+                    onClearAllSelection = onClearAllSelection,
                     onToggleClusterExpanded = onToggleClusterExpanded,
-                    onOpenClusterRulePicker = { activeClusterForRulePicker = it },
+                    onOpenClusterRuleSheet = { activeClusterForRuleSheet = it },
                     onClearClusterSelection = onClearClusterSelection,
                     onSelectGroup = onSelectGroup,
                     onTogglePhotoSelection = onTogglePhotoSelection,
                     onKeepOnlyThis = onKeepOnlyThis,
-                    onOpenPreview = onOpenPreview,
-                    onOpenSettings = { showSettingsDialog = true }
+                    onOpenPreview = onOpenPreview
                 )
             } else {
                 PhoneSinglePaneContent(
@@ -265,15 +263,16 @@ fun PhotoDedupeApp(
                     onOpenSystemSettings = onOpenSystemSettings,
                     onStartScan = onStartScan,
                     onCancelScan = onCancelScan,
-                    onApplySmartSelection = onApplySmartSelection,
-                    onClearSelection = onClearSelection,
+                    onToggleCompressedDuplicates = onToggleCompressedDuplicates,
+                    onToggleIncludeVideos = onToggleIncludeVideos,
+                    onOpenGlobalRuleSheet = { showGlobalRuleSheet = true },
+                    onClearAllSelection = onClearAllSelection,
                     onToggleClusterExpanded = onToggleClusterExpanded,
-                    onOpenClusterRulePicker = { activeClusterForRulePicker = it },
+                    onOpenClusterRuleSheet = { activeClusterForRuleSheet = it },
                     onClearClusterSelection = onClearClusterSelection,
                     onTogglePhotoSelection = onTogglePhotoSelection,
                     onKeepOnlyThis = onKeepOnlyThis,
-                    onOpenPreview = onOpenPreview,
-                    onOpenSettings = { showSettingsDialog = true }
+                    onOpenPreview = onOpenPreview
                 )
             }
         }
@@ -282,38 +281,59 @@ fun PhotoDedupeApp(
     // 全屏同组照片对比预览
     val previewCtx = state.previewContext
     if (previewCtx != null) {
-        val group = state.groups.firstOrNull { it.sha256 == previewCtx.groupSha256 }
+        val group = state.groups.firstOrNull { it.groupId == previewCtx.groupId }
         if (group != null) {
             PhotoPreviewDialog(
                 group = group,
                 initialPhotoId = previewCtx.initialPhotoId,
                 selectedForDeletionIds = state.selectedForDeletionIds,
                 repository = repository,
-                onToggleSelection = { photoId -> onTogglePhotoSelection(group.sha256, photoId) },
-                onKeepOnlyThis = { photoId -> onKeepOnlyThis(group.sha256, photoId) },
+                onToggleSelection = { photoId -> onTogglePhotoSelection(group.groupId, photoId) },
+                onKeepOnlyThis = { photoId -> onKeepOnlyThis(group.groupId, photoId) },
                 onDismiss = onClosePreview
             )
         }
     }
 
-    // 单大组自定义保留规则弹窗
-    val rulePickerCluster = activeClusterForRulePicker
-    if (rulePickerCluster != null) {
-        ClusterRetentionPickerDialog(
-            cluster = rulePickerCluster,
-            onApplyRule = { rule, alwaysPreferLocation ->
-                onApplyClusterRule(rulePickerCluster.clusterKey, rule, alwaysPreferLocation)
-                activeClusterForRulePicker = null
+    // 单个分组独立的 4 维可调序规则面板（Apple Bottom Sheet）
+    val sheetCluster = activeClusterForRuleSheet
+    if (sheetCluster != null) {
+        val initialCfg = sheetCluster.appliedConfig ?: state.globalConfig.copy(preferredAlbums = emptyList())
+        RetentionRuleBottomSheet(
+            title = "设定本组保留规则",
+            subtitle = "${sheetCluster.title} · 共 ${sheetCluster.groups.size} 组",
+            initialConfig = initialCfg,
+            cluster = sheetCluster,
+            showQualityProtectionOption = sheetCluster.hasCompressedGroups || state.includeCompressedDuplicates,
+            onApplySingleCluster = { config ->
+                onApplyClusterConfig(sheetCluster.clusterKey, config)
+                activeClusterForRuleSheet = null
             },
-            onClearClusterSelection = {
-                onClearClusterSelection(rulePickerCluster.clusterKey)
-                activeClusterForRulePicker = null
+            onClearSingleCluster = {
+                onClearClusterSelection(sheetCluster.clusterKey)
+                activeClusterForRuleSheet = null
             },
-            onDismiss = { activeClusterForRulePicker = null }
+            onDismiss = { activeClusterForRuleSheet = null }
         )
     }
 
-    // 应用内置回收站弹窗
+    // 全局规则批量套用面板
+    if (showGlobalRuleSheet) {
+        RetentionRuleBottomSheet(
+            title = "全局保留规则",
+            subtitle = "可一次性套用到尚未设定规则的分组，或覆盖全部分组",
+            initialConfig = state.globalConfig,
+            cluster = null,
+            showQualityProtectionOption = state.includeCompressedDuplicates,
+            onApplyGlobal = { config, onlyUnconfigured ->
+                onApplyGlobalConfig(config, onlyUnconfigured)
+                showGlobalRuleSheet = false
+            },
+            onDismiss = { showGlobalRuleSheet = false }
+        )
+    }
+
+    // 应用内置回收站
     if (state.showTrashBinDialog) {
         TrashBinDialog(
             entries = state.trashEntries,
@@ -332,21 +352,24 @@ fun PhotoDedupeApp(
         DeleteConfirmDialog(
             count = state.selectedDeletionCount,
             bytes = state.selectedDeletionBytes,
+            pendingRenameCount = state.pendingSuffixRenameCount,
             moveToTrash = state.moveToTrash,
             onConfirm = onConfirmDelete,
             onDismiss = onDismissDeleteConfirm
         )
     }
 
-    // 策略与设置弹窗
+    // 通用设置弹窗（排序与回收站安全开关）
     if (showSettingsDialog) {
-        StrategySettingsDialog(
-            keepStrategy = state.keepStrategy,
+        GeneralSettingsDialog(
             sortOrder = state.sortOrder,
             moveToTrash = state.moveToTrash,
-            onSelectKeepStrategy = onChangeKeepStrategy,
+            includeCompressed = state.includeCompressedDuplicates,
+            includeVideos = state.includeVideos,
             onSelectSortOrder = onChangeSortOrder,
             onToggleMoveToTrash = onToggleMoveToTrash,
+            onToggleIncludeCompressed = onToggleCompressedDuplicates,
+            onToggleIncludeVideos = onToggleIncludeVideos,
             onDismiss = { showSettingsDialog = false }
         )
     }
@@ -361,19 +384,20 @@ private fun PhoneSinglePaneContent(
     onOpenSystemSettings: () -> Unit,
     onStartScan: () -> Unit,
     onCancelScan: () -> Unit,
-    onApplySmartSelection: () -> Unit,
-    onClearSelection: () -> Unit,
+    onToggleCompressedDuplicates: (Boolean) -> Unit,
+    onToggleIncludeVideos: (Boolean) -> Unit,
+    onOpenGlobalRuleSheet: () -> Unit,
+    onClearAllSelection: () -> Unit,
     onToggleClusterExpanded: (String) -> Unit,
-    onOpenClusterRulePicker: (FolderClusterSection) -> Unit,
+    onOpenClusterRuleSheet: (FolderClusterSection) -> Unit,
     onClearClusterSelection: (String) -> Unit,
     onTogglePhotoSelection: (String, Long) -> Unit,
     onKeepOnlyThis: (String, Long) -> Unit,
-    onOpenPreview: (String, Long) -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenPreview: (String, Long) -> Unit
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         if (state.permissionState == PermissionAccessState.PARTIAL_ACCESS) {
@@ -386,14 +410,15 @@ private fun PhoneSinglePaneContent(
         }
 
         item(key = "header_card") {
-            ScanStatusCard(
+            ScanSummaryCard(
                 state = state,
                 clusterCount = clusters.size,
                 onStartScan = onStartScan,
                 onCancelScan = onCancelScan,
-                onApplySmartSelection = onApplySmartSelection,
-                onClearSelection = onClearSelection,
-                onOpenSettings = onOpenSettings
+                onToggleCompressedDuplicates = onToggleCompressedDuplicates,
+                onToggleIncludeVideos = onToggleIncludeVideos,
+                onOpenGlobalRuleSheet = onOpenGlobalRuleSheet,
+                onClearAllSelection = onClearAllSelection
             )
         }
 
@@ -408,31 +433,38 @@ private fun PhoneSinglePaneContent(
             val selectedInCluster = cluster.groups.sumOf { g ->
                 g.items.count { it.id in state.selectedForDeletionIds }
             }
+            val stripSuffixEnabled = cluster.appliedConfig?.stripSuffixOnKeptPhoto == true
+
             item(key = "cluster_header_${cluster.clusterKey}") {
                 FolderClusterHeaderCard(
                     cluster = cluster,
                     isExpanded = isExpanded,
                     selectedInCluster = selectedInCluster,
                     onToggleExpand = { onToggleClusterExpanded(cluster.clusterKey) },
-                    onChooseRetentionRule = { onOpenClusterRulePicker(cluster) },
+                    onConfigureRule = { onOpenClusterRuleSheet(cluster) },
                     onClearClusterSelection = { onClearClusterSelection(cluster.clusterKey) }
                 )
             }
             if (isExpanded) {
                 items(
                     items = cluster.groups,
-                    key = { "${cluster.clusterKey}_${it.sha256}" }
+                    key = { "${cluster.clusterKey}_${it.groupId}" }
                 ) { group ->
                     PhoneDuplicateGroupCard(
                         group = group,
                         selectedIds = state.selectedForDeletionIds,
+                        stripSuffixEnabled = stripSuffixEnabled,
                         repository = repository,
-                        onTogglePhoto = { photoId -> onTogglePhotoSelection(group.sha256, photoId) },
-                        onKeepOnlyThis = { photoId -> onKeepOnlyThis(group.sha256, photoId) },
-                        onPreviewPhoto = { photoId -> onOpenPreview(group.sha256, photoId) }
+                        onTogglePhoto = { photoId -> onTogglePhotoSelection(group.groupId, photoId) },
+                        onKeepOnlyThis = { photoId -> onKeepOnlyThis(group.groupId, photoId) },
+                        onPreviewPhoto = { photoId -> onOpenPreview(group.groupId, photoId) }
                     )
                 }
             }
+        }
+
+        item(key = "bottom_spacer") {
+            Spacer(modifier = Modifier.height(16.dp))
         }
     }
 }
@@ -446,19 +478,19 @@ private fun TabletTwoPaneContent(
     onOpenSystemSettings: () -> Unit,
     onStartScan: () -> Unit,
     onCancelScan: () -> Unit,
-    onApplySmartSelection: () -> Unit,
-    onClearSelection: () -> Unit,
+    onToggleCompressedDuplicates: (Boolean) -> Unit,
+    onToggleIncludeVideos: (Boolean) -> Unit,
+    onOpenGlobalRuleSheet: () -> Unit,
+    onClearAllSelection: () -> Unit,
     onToggleClusterExpanded: (String) -> Unit,
-    onOpenClusterRulePicker: (FolderClusterSection) -> Unit,
+    onOpenClusterRuleSheet: (FolderClusterSection) -> Unit,
     onClearClusterSelection: (String) -> Unit,
     onSelectGroup: (String) -> Unit,
     onTogglePhotoSelection: (String, Long) -> Unit,
     onKeepOnlyThis: (String, Long) -> Unit,
-    onOpenPreview: (String, Long) -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenPreview: (String, Long) -> Unit
 ) {
     Row(modifier = Modifier.fillMaxSize()) {
-        // 左侧栏：扫描控制与按相册目录归类的重复组列表
         LazyColumn(
             modifier = Modifier
                 .weight(0.42f)
@@ -476,14 +508,15 @@ private fun TabletTwoPaneContent(
             }
 
             item(key = "header_card") {
-                ScanStatusCard(
+                ScanSummaryCard(
                     state = state,
                     clusterCount = clusters.size,
                     onStartScan = onStartScan,
                     onCancelScan = onCancelScan,
-                    onApplySmartSelection = onApplySmartSelection,
-                    onClearSelection = onClearSelection,
-                    onOpenSettings = onOpenSettings
+                    onToggleCompressedDuplicates = onToggleCompressedDuplicates,
+                    onToggleIncludeVideos = onToggleIncludeVideos,
+                    onOpenGlobalRuleSheet = onOpenGlobalRuleSheet,
+                    onClearAllSelection = onClearAllSelection
                 )
             }
 
@@ -504,32 +537,31 @@ private fun TabletTwoPaneContent(
                         isExpanded = isExpanded,
                         selectedInCluster = selectedInCluster,
                         onToggleExpand = { onToggleClusterExpanded(cluster.clusterKey) },
-                        onChooseRetentionRule = { onOpenClusterRulePicker(cluster) },
+                        onConfigureRule = { onOpenClusterRuleSheet(cluster) },
                         onClearClusterSelection = { onClearClusterSelection(cluster.clusterKey) }
                     )
                 }
                 if (isExpanded) {
                     items(
                         items = cluster.groups,
-                        key = { "tablet_${cluster.clusterKey}_${it.sha256}" }
+                        key = { "tablet_${cluster.clusterKey}_${it.groupId}" }
                     ) { group ->
-                        val isSelectedGroup = group.sha256 == state.activeDetailGroup?.sha256
+                        val isSelectedGroup = group.groupId == state.activeDetailGroup?.groupId
                         val selectedCountInGroup = group.items.count { it.id in state.selectedForDeletionIds }
                         TabletGroupListItem(
                             group = group,
                             isActive = isSelectedGroup,
                             selectedForDeleteCount = selectedCountInGroup,
                             repository = repository,
-                            onClick = { onSelectGroup(group.sha256) }
+                            onClick = { onSelectGroup(group.groupId) }
                         )
                     }
                 }
             }
         }
 
-        VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        VerticalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
 
-        // 右侧栏：当前选中重复组的大图网格对比区
         val detailGroup = state.activeDetailGroup
         Box(
             modifier = Modifier
@@ -546,15 +578,15 @@ private fun TabletTwoPaneContent(
                         Icon(
                             imageVector = Icons.Outlined.PhotoLibrary,
                             contentDescription = null,
-                            modifier = Modifier.size(56.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                            modifier = Modifier.size(52.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
                         )
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
                             text = if (state.scanProgress.isScanning) {
-                                "正在扫描手机与平板中的重复照片…"
+                                "正在分析重复照片…"
                             } else {
-                                "点击左侧“开始扫描”，即可在此处对比各组重复照片详情"
+                                "点击“开始扫描”后，在此对比各组照片细节"
                             },
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -562,13 +594,16 @@ private fun TabletTwoPaneContent(
                     }
                 }
             } else {
+                val stripSuffixEnabled = state.clusterConfigs[detailGroup.folderClusterKey]
+                    ?.stripSuffixOnKeptPhoto == true
                 TabletGroupDetailPane(
                     group = detailGroup,
                     selectedIds = state.selectedForDeletionIds,
+                    stripSuffixEnabled = stripSuffixEnabled,
                     repository = repository,
-                    onTogglePhoto = { photoId -> onTogglePhotoSelection(detailGroup.sha256, photoId) },
-                    onKeepOnlyThis = { photoId -> onKeepOnlyThis(detailGroup.sha256, photoId) },
-                    onPreviewPhoto = { photoId -> onOpenPreview(detailGroup.sha256, photoId) }
+                    onTogglePhoto = { photoId -> onTogglePhotoSelection(detailGroup.groupId, photoId) },
+                    onKeepOnlyThis = { photoId -> onKeepOnlyThis(detailGroup.groupId, photoId) },
+                    onPreviewPhoto = { photoId -> onOpenPreview(detailGroup.groupId, photoId) }
                 )
             }
         }
@@ -585,55 +620,57 @@ private fun PermissionRequiredScreen(
         modifier = modifier.padding(24.dp),
         contentAlignment = Alignment.Center
     ) {
-        Card(
+        Surface(
             modifier = Modifier.fillMaxWidth(0.95f),
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
-            )
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surface
         ) {
             Column(
-                modifier = Modifier.padding(24.dp),
+                modifier = Modifier.padding(28.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Surface(
                     shape = CircleShape,
                     color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier.size(72.dp)
+                    modifier = Modifier.size(68.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.Outlined.PhotoLibrary,
                             contentDescription = null,
-                            modifier = Modifier.size(36.dp),
-                            tint = MaterialTheme.colorScheme.onPrimaryContainer
+                            modifier = Modifier.size(32.dp),
+                            tint = MaterialTheme.colorScheme.primary
                         )
                     }
                 }
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(18.dp))
                 Text(
-                    text = "需要访问手机中的照片",
+                    text = "允许访问照片",
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "本应用完全离线运行，仅在设备本地计算文件 SHA-256 哈希，找出 100% 完全相同的重复照片，绝不会上传任何图片或数据。",
+                    text = "完全在设备本地离线扫描重复照片，支持识别同画质与压缩副本，绝不上传任何图片。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(22.dp))
                 Button(
                     onClick = onRequestPermission,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    shape = RoundedCornerShape(14.dp)
                 ) {
-                    Text("授予照片访问权限")
+                    Text("授予照片权限", fontWeight = FontWeight.SemiBold)
                 }
                 Spacer(modifier = Modifier.height(8.dp))
-                OutlinedButton(
+                TextButton(
                     onClick = onOpenSystemSettings,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("前往系统设置手动开启")
+                    Text("前往系统设置")
                 }
             }
         }
@@ -645,39 +682,42 @@ private fun PartialPermissionCard(
     onGrantMore: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
-    Card(
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.tertiaryContainer
-        )
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+        Column(modifier = Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
                     imageVector = Icons.Outlined.WarningAmber,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onTertiaryContainer
+                    tint = Color(0xFFFF9500),
+                    modifier = Modifier.size(20.dp)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "当前仅授予“部分照片”权限",
+                    text = "当前仅授予“部分照片”访问权限",
                     style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                    fontWeight = FontWeight.SemiBold
                 )
             }
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "系统限制下只能扫描你勾选的照片。建议在权限弹窗中选择“全部允许”，或到系统设置中改为“始终允许全部”。",
+                text = "建议改为“全部允许”，以便扫描整个相册中的重复照片。",
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onTertiaryContainer
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(modifier = Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilledTonalButton(onClick = onGrantMore) {
-                    Text("补充授权照片")
+                FilledTonalButton(
+                    onClick = onGrantMore,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                ) {
+                    Text("补充授权")
                 }
                 TextButton(onClick = onOpenSettings) {
-                    Text("打开权限设置")
+                    Text("打开设置")
                 }
             }
         }
@@ -685,22 +725,22 @@ private fun PartialPermissionCard(
 }
 
 @Composable
-private fun ScanStatusCard(
+private fun ScanSummaryCard(
     state: PhotoDedupeUiState,
     clusterCount: Int,
     onStartScan: () -> Unit,
     onCancelScan: () -> Unit,
-    onApplySmartSelection: () -> Unit,
-    onClearSelection: () -> Unit,
-    onOpenSettings: () -> Unit
+    onToggleCompressedDuplicates: (Boolean) -> Unit,
+    onToggleIncludeVideos: (Boolean) -> Unit,
+    onOpenGlobalRuleSheet: () -> Unit,
+    onClearAllSelection: () -> Unit
 ) {
     val progress = state.scanProgress
-    Card(
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.48f)
-        )
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Column(modifier = Modifier.padding(18.dp)) {
             if (progress.isScanning) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -718,11 +758,17 @@ private fun ScanStatusCard(
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 if (progress.phase == ScanPhase.QUERYING_MEDIASTORE) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(CircleShape)
+                    )
                 } else {
                     LinearProgressIndicator(
                         progress = { progress.fraction },
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(CircleShape)
                     )
                 }
                 Spacer(modifier = Modifier.height(8.dp))
@@ -740,84 +786,147 @@ private fun ScanStatusCard(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = if (state.groups.isNotEmpty()) {
-                                "已按相册分为 $clusterCount 个大组 · 共 ${state.groups.size} 组重复"
+                                "$clusterCount 个相册分组 · ${state.groups.size} 组重复"
                             } else if (state.hasCompletedAtLeastOneScan) {
-                                "扫描完成 · 未发现重复照片"
+                                "相册很干净"
                             } else {
-                                "准备就绪"
+                                "扫描重复照片"
                             },
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
-                        Spacer(modifier = Modifier.height(4.dp))
+                        Spacer(modifier = Modifier.height(3.dp))
                         Text(
                             text = if (state.groups.isNotEmpty()) {
-                                "共 ${state.totalDuplicateExtraCount} 张多余副本 · 最多可释放 ${formatBytes(state.totalReclaimableBytes)}"
+                                "${state.totalDuplicateExtraCount} 个多余副本 · 最多可释放 ${formatBytes(state.totalReclaimableBytes)}"
                             } else {
-                                "点击右侧按钮扫描全机照片（支持 JPEG / PNG / HEIC / RAW 等）"
+                                "本地离线扫描，按分组自由定制保留顺序"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        val lastScan = state.lastScanTimestampMillis
+                        if (lastScan != null && lastScan > 0L) {
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "上次扫描：${formatDateTime(lastScan)}${if (state.isRestoredFromCache) "（已从缓存恢复）" else ""}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
                     }
                     Spacer(modifier = Modifier.width(12.dp))
-                    Button(onClick = onStartScan) {
-                        Icon(
-                            imageVector = Icons.Outlined.PlayArrow,
-                            contentDescription = null
+                    Button(
+                        onClick = onStartScan,
+                        shape = RoundedCornerShape(20.dp),
+                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)
+                    ) {
+                        Text(
+                            text = if (state.hasCompletedAtLeastOneScan) "重新扫描" else "开始扫描",
+                            fontWeight = FontWeight.SemiBold
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(if (state.hasCompletedAtLeastOneScan) "重新扫描" else "开始扫描")
                     }
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(14.dp))
+                HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // 压缩同源图（防连拍）开关
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    AssistChip(
-                        onClick = onOpenSettings,
-                        leadingIcon = {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "包含压缩图与元数据差异图",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "识别微信等压缩副本及地点/时间不同的同源原图，自动排除连拍",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = state.includeCompressedDuplicates,
+                        onCheckedChange = onToggleCompressedDuplicates
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // 重复视频查重开关
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "包含重复视频",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "同时扫描相册中的完全相同与压缩重复视频",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = state.includeVideos,
+                        onCheckedChange = onToggleIncludeVideos
+                    )
+                }
+
+                if (state.groups.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = onOpenGlobalRuleSheet,
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor = MaterialTheme.colorScheme.primary
+                            )
+                        ) {
                             Icon(
-                                imageVector = Icons.Outlined.Settings,
+                                imageVector = Icons.Outlined.Tune,
                                 contentDescription = null,
                                 modifier = Modifier.size(16.dp)
                             )
-                        },
-                        label = {
+                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = state.keepStrategy.label,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                text = "全局规则套用",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold
                             )
                         }
-                    )
-                    if (state.groups.isNotEmpty()) {
-                        AssistChip(
-                            onClick = onApplySmartSelection,
-                            leadingIcon = {
+                        if (state.selectedDeletionCount > 0) {
+                            OutlinedButton(
+                                onClick = onClearAllSelection,
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                            ) {
                                 Icon(
-                                    imageVector = Icons.Outlined.AutoFixHigh,
+                                    imageVector = Icons.Outlined.ClearAll,
                                     contentDescription = null,
                                     modifier = Modifier.size(16.dp)
                                 )
-                            },
-                            label = { Text("智能全选") }
-                        )
-                        if (state.selectedDeletionCount > 0) {
-                            AssistChip(
-                                onClick = onClearSelection,
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Outlined.ClearAll,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                },
-                                label = { Text("清空") }
-                            )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("清空勾选", style = MaterialTheme.typography.labelLarge)
+                            }
                         }
                     }
                 }
@@ -832,63 +941,68 @@ private fun FolderClusterHeaderCard(
     isExpanded: Boolean,
     selectedInCluster: Int,
     onToggleExpand: () -> Unit,
-    onChooseRetentionRule: () -> Unit,
+    onConfigureRule: () -> Unit,
     onClearClusterSelection: () -> Unit
 ) {
-    Card(
+    Surface(
         modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
-        ),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+        Column(modifier = Modifier.padding(16.dp)) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable(onClick = onToggleExpand),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.Folder,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(22.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = cluster.title,
-                        style = MaterialTheme.typography.titleSmall,
+                        style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(modifier = Modifier.height(2.dp))
+                    Spacer(modifier = Modifier.height(3.dp))
                     Text(
-                        text = "${cluster.groups.size} 组重复（${cluster.totalExtraDuplicateCount} 张多余）· 可释放 ${formatBytes(cluster.totalReclaimableBytes)} · 已选 $selectedInCluster 张",
+                        text = buildString {
+                            append("${cluster.groups.size} 组 · 可省 ${formatBytes(cluster.totalReclaimableBytes)}")
+                            if (selectedInCluster > 0) {
+                                append(" · 已选 $selectedInCluster 张")
+                            }
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (selectedInCluster > 0) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     )
                 }
+                Spacer(modifier = Modifier.width(8.dp))
                 Icon(
                     imageVector = if (isExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                    contentDescription = if (isExpanded) "收起分组" else "展开分组",
+                    contentDescription = if (isExpanded) "收起" else "展开",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
-            if (!cluster.appliedRuleLabel.isNullOrBlank()) {
-                Spacer(modifier = Modifier.height(6.dp))
+            val appliedSummary = cluster.appliedRuleSummary
+            if (!appliedSummary.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
                 Surface(
-                    shape = RoundedCornerShape(6.dp),
+                    shape = RoundedCornerShape(8.dp),
                     color = MaterialTheme.colorScheme.primaryContainer
                 ) {
                     Text(
-                        text = "当前保留方式：${cluster.appliedRuleLabel}",
+                        text = appliedSummary,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -900,23 +1014,36 @@ private fun FolderClusterHeaderCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 FilledTonalButton(
-                    onClick = onChooseRetentionRule,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    onClick = onConfigureRule,
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.background,
+                        contentColor = MaterialTheme.colorScheme.primary
+                    )
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Tune,
                         contentDescription = null,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(15.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("选择本组保留方式", style = MaterialTheme.typography.labelMedium)
+                    Text(
+                        text = if (appliedSummary == null) "设定本组保留规则" else "调整本组规则",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
                 if (selectedInCluster > 0) {
                     TextButton(
                         onClick = onClearClusterSelection,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                     ) {
-                        Text("清空本组勾选", style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            text = "清空本组",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
@@ -925,165 +1052,32 @@ private fun FolderClusterHeaderCard(
 }
 
 @Composable
-private fun ClusterRetentionPickerDialog(
-    cluster: FolderClusterSection,
-    onApplyRule: (ClusterRetentionRule, Boolean) -> Unit,
-    onClearClusterSelection: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    var alwaysPreferLocation by remember(cluster.clusterKey) { mutableStateOf(true) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Column {
-                Text("选择本大组保留方式", style = MaterialTheme.typography.titleLarge)
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "${cluster.title}（共 ${cluster.groups.size} 组）",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        modifier = Modifier.weight(1f),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.LocationOn,
-                            contentDescription = null,
-                            tint = Color(0xFF0288D1),
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Column {
-                            Text("绝对优先保留含地点照片", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                            Text(
-                                text = "关闭后可严格按下方所选目录或规则保留",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                    Switch(
-                        checked = alwaysPreferLocation,
-                        onCheckedChange = { alwaysPreferLocation = it }
-                    )
-                }
-
-                HorizontalDivider()
-
-                if (cluster.isCrossFolder) {
-                    Text(
-                        text = "按指定相册目录保留（清理其他目录副本）",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    cluster.distinctFolders.forEach { folder ->
-                        OutlinedButton(
-                            onClick = {
-                                onApplyRule(
-                                    ClusterRetentionRule.PreferFolder(folder),
-                                    alwaysPreferLocation
-                                )
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Folder,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "保留「$folder」",
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    HorizontalDivider()
-                }
-
-                Text(
-                    text = "按规则自动选择",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Bold
-                )
-
-                val generalRules = listOf(
-                    ClusterRetentionRule.SmartDefault,
-                    ClusterRetentionRule.OriginalFilename,
-                    ClusterRetentionRule.Earliest,
-                    ClusterRetentionRule.Latest
-                )
-                generalRules.forEach { rule ->
-                    FilledTonalButton(
-                        onClick = { onApplyRule(rule, alwaysPreferLocation) },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(rule.displayLabel())
-                    }
-                }
-
-                HorizontalDivider()
-
-                TextButton(
-                    onClick = onClearClusterSelection,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("清空本大组勾选（改为手动自选）")
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("关闭")
-            }
-        }
-    )
-}
-
-@Composable
 private fun NoDuplicatesCard(totalScanned: Int) {
-    Card(
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
-        )
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(28.dp),
+                .padding(32.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Icon(
                 imageVector = Icons.Filled.CheckCircle,
                 contentDescription = null,
                 modifier = Modifier.size(48.dp),
-                tint = MaterialTheme.colorScheme.primary
+                tint = MaterialTheme.colorScheme.secondary
             )
             Spacer(modifier = Modifier.height(12.dp))
             Text(
-                text = "相册非常干净！",
+                text = "未发现重复照片",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "已检查 $totalScanned 张照片，没有发现文件字节完全相同的副本。",
+                text = "已检查 $totalScanned 张照片，你的相册非常整洁。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1095,49 +1089,68 @@ private fun NoDuplicatesCard(totalScanned: Int) {
 private fun PhoneDuplicateGroupCard(
     group: DuplicateGroup,
     selectedIds: Set<Long>,
+    stripSuffixEnabled: Boolean,
     repository: MediaStorePhotoRepository,
     onTogglePhoto: (Long) -> Unit,
     onKeepOnlyThis: (Long) -> Unit,
     onPreviewPhoto: (Long) -> Unit
 ) {
     val selectedInGroup = group.items.count { it.id in selectedIds }
-    Card(
+
+    Surface(
         modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface
-        ),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
+        Column(modifier = Modifier.padding(14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
                     Text(
-                        text = "${group.items.size} 张完全相同 · 单张 ${formatBytes(group.fileSizeBytes)}",
+                        text = if (group.isVideoGroup) {
+                            "${group.items.size} 个视频 · ${group.matchKind.label}"
+                        } else {
+                            "${group.items.size} 张 · ${group.matchKind.label}"
+                        },
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold
                     )
-                    Text(
-                        text = "SHA-256 ${group.shortHash}… · 已选清理 $selectedInGroup 张",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    if (selectedInGroup > 0) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.errorContainer
+                        ) {
+                            Text(
+                                text = "已选 $selectedInGroup",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                 }
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer
-                ) {
-                    Text(
-                        text = "可省 ${formatBytes(group.reclaimableBytes)}",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
-                }
+                Text(
+                    text = "可省 ${formatBytes(group.reclaimableBytes)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            if (group.keepReasonBadges.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "推荐依据：${group.keepReasonBadges.joinToString(" · ")}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
             }
 
             Spacer(modifier = Modifier.height(10.dp))
@@ -1152,10 +1165,12 @@ private fun PhoneDuplicateGroupCard(
                     val isMarked = photo.id in selectedIds
                     PhotoDuplicateTile(
                         photo = photo,
+                        group = group,
                         isMarkedForDelete = isMarked,
                         isRecommendedKeep = photo.id == group.recommendedKeepId && !isMarked,
+                        willStripSuffix = stripSuffixEnabled && !isMarked && selectedInGroup > 0 && photo.isCopySuffixedName,
                         repository = repository,
-                        modifier = Modifier.width(142.dp),
+                        modifier = Modifier.width(152.dp),
                         onToggle = { onTogglePhoto(photo.id) },
                         onKeepOnlyThis = { onKeepOnlyThis(photo.id) },
                         onPreview = { onPreviewPhoto(photo.id) }
@@ -1174,23 +1189,17 @@ private fun TabletGroupListItem(
     repository: MediaStorePhotoRepository,
     onClick: () -> Unit
 ) {
-    val containerColor = if (isActive) {
-        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
-    } else {
-        MaterialTheme.colorScheme.surface
-    }
-    val borderColor = if (isActive) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.outlineVariant
-    }
-
-    Card(
+    Surface(
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
             .clickable(onClick = onClick),
-        colors = CardDefaults.cardColors(containerColor = containerColor),
-        border = BorderStroke(if (isActive) 1.5.dp else 1.dp, borderColor)
+        shape = RoundedCornerShape(14.dp),
+        color = if (isActive) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.surface
+        }
     ) {
         Row(
             modifier = Modifier.padding(12.dp),
@@ -1200,15 +1209,19 @@ private fun TabletGroupListItem(
                 repository = repository,
                 contentUri = group.items.first().contentUri,
                 contentDescription = group.items.first().displayName,
-                sizePx = 240,
+                sizePx = 220,
                 modifier = Modifier
-                    .size(64.dp)
+                    .size(58.dp)
                     .clip(RoundedCornerShape(10.dp))
             )
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "${group.items.size} 张重复 · 可释放 ${formatBytes(group.reclaimableBytes)}",
+                    text = if (group.isVideoGroup) {
+                        "${group.items.size} 个视频 · ${group.matchKind.label}"
+                    } else {
+                        "${group.items.size} 张 · ${group.matchKind.label}"
+                    },
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -1216,20 +1229,19 @@ private fun TabletGroupListItem(
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "单张 ${formatBytes(group.fileSizeBytes)} · ${group.items.first().resolutionText}",
+                    text = "可省 ${formatBytes(group.reclaimableBytes)} · ${group.items.first().resolutionText}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "已勾选清理 $selectedForDeleteCount / ${group.items.size} 张",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (selectedForDeleteCount > 0) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    }
-                )
+                if (selectedForDeleteCount > 0) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "待清理 $selectedForDeleteCount 张",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
             }
         }
     }
@@ -1239,11 +1251,13 @@ private fun TabletGroupListItem(
 private fun TabletGroupDetailPane(
     group: DuplicateGroup,
     selectedIds: Set<Long>,
+    stripSuffixEnabled: Boolean,
     repository: MediaStorePhotoRepository,
     onTogglePhoto: (Long) -> Unit,
     onKeepOnlyThis: (Long) -> Unit,
     onPreviewPhoto: (Long) -> Unit
 ) {
+    val selectedInGroup = group.items.count { it.id in selectedIds }
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1252,33 +1266,26 @@ private fun TabletGroupDetailPane(
         ) {
             Column {
                 Text(
-                    text = "组内照片对比（共 ${group.items.size} 张）",
+                    text = "组内对比（共 ${group.items.size} 张 · ${group.matchKind.label}）",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
-                Text(
-                    text = "SHA-256: ${group.sha256.take(24)}… · 单张大小 ${formatBytes(group.fileSizeBytes)}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                if (group.keepReasonBadges.isNotEmpty()) {
+                    Text(
+                        text = "推荐依据：${group.keepReasonBadges.joinToString(" · ")}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
             }
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer
-            ) {
-                Text(
-                    text = "可释放 ${formatBytes(group.reclaimableBytes)}",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                )
-            }
+            Text(
+                text = "可省 ${formatBytes(group.reclaimableBytes)}",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
         LazyVerticalGrid(
             columns = GridCells.Adaptive(minSize = 196.dp),
@@ -1293,8 +1300,10 @@ private fun TabletGroupDetailPane(
                 val isMarked = photo.id in selectedIds
                 PhotoDuplicateTile(
                     photo = photo,
+                    group = group,
                     isMarkedForDelete = isMarked,
                     isRecommendedKeep = photo.id == group.recommendedKeepId && !isMarked,
+                    willStripSuffix = stripSuffixEnabled && !isMarked && selectedInGroup > 0 && photo.isCopySuffixedName,
                     repository = repository,
                     modifier = Modifier.fillMaxWidth(),
                     onToggle = { onTogglePhoto(photo.id) },
@@ -1306,33 +1315,31 @@ private fun TabletGroupDetailPane(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PhotoDuplicateTile(
     photo: PhotoItem,
+    group: DuplicateGroup,
     isMarkedForDelete: Boolean,
     isRecommendedKeep: Boolean,
+    willStripSuffix: Boolean,
     repository: MediaStorePhotoRepository,
     modifier: Modifier = Modifier,
     onToggle: () -> Unit,
     onKeepOnlyThis: () -> Unit,
     onPreview: () -> Unit
 ) {
-    val borderColor = when {
-        isMarkedForDelete -> MaterialTheme.colorScheme.error
-        isRecommendedKeep -> MaterialTheme.colorScheme.primary
-        else -> MaterialTheme.colorScheme.outlineVariant
-    }
-
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
-            .border(width = if (isMarkedForDelete || isRecommendedKeep) 2.dp else 1.dp, color = borderColor, shape = RoundedCornerShape(12.dp))
-            .background(MaterialTheme.colorScheme.surface)
+            .clip(RoundedCornerShape(14.dp))
+            .background(MaterialTheme.colorScheme.background)
     ) {
+        // 无粗边框的圆润照片区（点击看大图）
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(1f)
+                .clip(RoundedCornerShape(12.dp))
                 .clickable(onClick = onPreview)
         ) {
             PhotoThumbnailImage(
@@ -1343,129 +1350,102 @@ private fun PhotoDuplicateTile(
                 modifier = Modifier.fillMaxSize()
             )
 
-            // 文件夹标签
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(6.dp),
-                shape = RoundedCornerShape(6.dp),
-                color = Color.Black.copy(alpha = 0.65f)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically
+            // 选中待清理时叠加柔和暗层，对比一目了然
+            if (isMarkedForDelete) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.25f))
+                )
+            }
+
+            // 左上角：极简磨砂“保留”胶囊
+            if (isRecommendedKeep) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.92f)
                 ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Folder,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(12.dp)
-                    )
-                    Spacer(modifier = Modifier.width(3.dp))
                     Text(
-                        text = shortFolderLabel(photo),
+                        text = "保留",
                         color = Color.White,
                         style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                     )
                 }
             }
 
-            // 放大提示角标
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(6.dp),
-                shape = CircleShape,
-                color = Color.Black.copy(alpha = 0.5f)
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.ZoomIn,
-                    contentDescription = "查看大图",
-                    tint = Color.White,
-                    modifier = Modifier
-                        .padding(4.dp)
-                        .size(16.dp)
-                )
-            }
-
-            // 勾选框
+            // 右上角：iOS Photos 风格圆形勾选按钮
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(4.dp)
+                    .padding(6.dp)
+                    .size(26.dp)
                     .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.45f))
-                    .clickable(onClick = onToggle)
-                    .padding(4.dp)
+                    .background(
+                        if (isMarkedForDelete) MaterialTheme.colorScheme.error
+                        else Color.Black.copy(alpha = 0.35f)
+                    )
+                    .clickable(onClick = onToggle),
+                contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = if (isMarkedForDelete) {
-                        Icons.Filled.CheckCircle
-                    } else {
-                        Icons.Outlined.RadioButtonUnchecked
-                    },
-                    contentDescription = if (isMarkedForDelete) "已标记清理" else "保留此照片",
-                    tint = if (isMarkedForDelete) MaterialTheme.colorScheme.error else Color.White,
-                    modifier = Modifier.size(22.dp)
-                )
+                if (isMarkedForDelete) {
+                    Icon(
+                        imageVector = Icons.Filled.Check,
+                        contentDescription = "已选待清理",
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp)
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clip(CircleShape)
+                            .background(Color.Transparent)
+                    )
+                }
             }
 
-            // 左上角徽标列：建议保留 + 地点信息
-            Column(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                if (isRecommendedKeep) {
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = MaterialTheme.colorScheme.primary
+            // 右下角：Apple Photos 风格视频时长胶囊
+            if (photo.isVideo) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(6.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color.Black.copy(alpha = 0.62f)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "建议保留",
-                            color = MaterialTheme.colorScheme.onPrimary,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        Icon(
+                            imageVector = Icons.Filled.PlayArrow,
+                            contentDescription = "视频",
+                            tint = Color.White,
+                            modifier = Modifier.size(12.dp)
                         )
-                    }
-                }
-                if (photo.hasLocation) {
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = Color(0xE60277BD)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.LocationOn,
-                                contentDescription = "包含地点信息",
-                                tint = Color.White,
-                                modifier = Modifier.size(12.dp)
-                            )
-                            Spacer(modifier = Modifier.width(2.dp))
-                            Text(
-                                text = "有地点",
-                                color = Color.White,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
+                        Spacer(modifier = Modifier.width(2.dp))
+                        Text(
+                            text = photo.durationText.ifBlank { "视频" },
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Medium
+                        )
                     }
                 }
             }
         }
 
+        // 下方精简两行信息 + 差异感知微标签
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable(onClick = onToggle)
-                .padding(horizontal = 8.dp, vertical = 6.dp)
+                .padding(horizontal = 8.dp, vertical = 8.dp)
         ) {
             Text(
                 text = photo.displayName,
@@ -1474,14 +1454,93 @@ private fun PhotoDuplicateTile(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            Spacer(modifier = Modifier.height(2.dp))
             Text(
-                text = formatDateTime(photo.effectiveTimestampMillis),
+                text = "${photo.simplifiedAlbumName} · ${formatBytes(photo.sizeBytes)}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
+
+            // 仅在存在差异或高价值特征时展示微标签，保持画面清爽
+            val diffTags = buildList {
+                if (photo.hasLocation && (group.hasLocationVariance || isRecommendedKeep)) {
+                    add("地点" to Color(0xFF007AFF))
+                }
+                if (group.hasResolutionVariance) {
+                    if (group.isHighestQualityInGroup(photo)) {
+                        add("高清原图" to Color(0xFF34C759))
+                    } else {
+                        add("压缩图" to Color(0xFFFF9500))
+                    }
+                }
+                if (photo.namingTier == NamingTier.USER_RENAMED_CLEAN ||
+                    photo.namingTier == NamingTier.USER_RENAMED_SUFFIXED
+                ) {
+                    add("手动命名" to Color(0xFF5856D6))
+                }
+            }
+
+            if (diffTags.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(5.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    diffTags.forEach { (label, tint) ->
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = tint.copy(alpha = 0.12f)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (label == "地点") {
+                                    Icon(
+                                        imageVector = Icons.Filled.LocationOn,
+                                        contentDescription = null,
+                                        tint = tint,
+                                        modifier = Modifier.size(10.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(2.dp))
+                                }
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tint,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (group.hasTimeVariance) {
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = formatDateTime(photo.effectiveTimestampMillis),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
+            }
+
+            if (willStripSuffix) {
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = "→ 精简为 ${photo.strippedDisplayName}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
             if (isMarkedForDelete) {
-                Spacer(modifier = Modifier.height(2.dp))
+                Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = "设为仅留此张",
                     style = MaterialTheme.typography.labelSmall,
@@ -1498,64 +1557,74 @@ private fun PhotoDuplicateTile(
 private fun CleanupBottomBar(
     selectedCount: Int,
     selectedBytes: Long,
+    pendingRenameCount: Int,
     moveToTrash: Boolean,
     isBusy: Boolean,
     onCleanupClick: () -> Unit
 ) {
     Surface(
-        tonalElevation = 8.dp,
-        shadowElevation = 8.dp
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+        shadowElevation = 10.dp
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = if (selectedCount > 0) {
-                        "已选 $selectedCount 张 · 释放 ${formatBytes(selectedBytes)}"
-                    } else {
-                        "未选择待清理照片"
-                    },
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = if (moveToTrash) "将移入本应用回收站（随时可恢复原相册）" else "注意：将直接永久删除，不可恢复",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (moveToTrash) {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    } else {
-                        MaterialTheme.colorScheme.error
-                    }
-                )
-            }
-            Spacer(modifier = Modifier.width(12.dp))
-            Button(
-                onClick = onCleanupClick,
-                enabled = selectedCount > 0 && !isBusy,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (moveToTrash) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.error
-                    }
-                )
+        Column(modifier = Modifier.fillMaxWidth()) {
+            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = if (moveToTrash) {
-                        Icons.Outlined.RestoreFromTrash
-                    } else {
-                        Icons.Outlined.DeleteForever
-                    },
-                    contentDescription = null
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(if (isBusy) "备份中…" else if (moveToTrash) "移入回收站" else "永久删除")
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "已选 $selectedCount 张 · 释放 ${formatBytes(selectedBytes)}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = buildString {
+                            append(if (moveToTrash) "移入应用回收站（可随时恢复）" else "直接永久删除，不可恢复")
+                            if (pendingRenameCount > 0) {
+                                append(" · 精简 $pendingRenameCount 张后缀")
+                            }
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (moveToTrash) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        }
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Button(
+                    onClick = onCleanupClick,
+                    enabled = selectedCount > 0 && !isBusy,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (moveToTrash) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        }
+                    )
+                ) {
+                    Icon(
+                        imageVector = if (moveToTrash) {
+                            Icons.Outlined.RestoreFromTrash
+                        } else {
+                            Icons.Outlined.DeleteForever
+                        },
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (isBusy) "处理中…" else if (moveToTrash) "移入回收站" else "永久删除",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
         }
     }
@@ -1565,12 +1634,15 @@ private fun CleanupBottomBar(
 private fun DeleteConfirmDialog(
     count: Int,
     bytes: Long,
+    pendingRenameCount: Int,
     moveToTrash: Boolean,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(22.dp),
         icon = {
             Icon(
                 imageVector = if (moveToTrash) {
@@ -1583,20 +1655,29 @@ private fun DeleteConfirmDialog(
             )
         },
         title = {
-            Text(if (moveToTrash) "确认移入本应用回收站？" else "确认永久删除这些照片？")
+            Text(
+                text = if (moveToTrash) "移入应用回收站？" else "确认永久删除？",
+                fontWeight = FontWeight.Bold
+            )
         },
         text = {
+            val renameNote = if (pendingRenameCount > 0) {
+                "\n\n清理完成后，还将为你自动去除 $pendingRenameCount 张保留照片的冗余后缀。"
+            } else {
+                ""
+            }
             Text(
                 if (moveToTrash) {
-                    "将先把 $count 张重复照片（共 ${formatBytes(bytes)}）无损备份到本应用回收站，再由系统移除原相册副本。后续可随时在右上角「回收站」一键恢复回原相册，或彻底清空释放空间。"
+                    "将先无损备份 $count 张照片（${formatBytes(bytes)}）至本应用回收站，再移除原相册副本。可随时在右上角恢复或彻底清空。$renameNote"
                 } else {
-                    "即将永久删除 $count 张重复照片（共 ${formatBytes(bytes)}），删除后无法恢复，请确认已保留需要的照片。"
+                    "即将永久删除 $count 张重复照片（${formatBytes(bytes)}），删除后无法恢复。$renameNote"
                 }
             )
         },
         confirmButton = {
             Button(
                 onClick = onConfirm,
+                shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (moveToTrash) {
                         MaterialTheme.colorScheme.primary
@@ -1617,65 +1698,37 @@ private fun DeleteConfirmDialog(
 }
 
 @Composable
-private fun StrategySettingsDialog(
-    keepStrategy: KeepStrategy,
+private fun GeneralSettingsDialog(
     sortOrder: GroupSortOrder,
     moveToTrash: Boolean,
-    onSelectKeepStrategy: (KeepStrategy) -> Unit,
+    includeCompressed: Boolean,
+    includeVideos: Boolean,
     onSelectSortOrder: (GroupSortOrder) -> Unit,
     onToggleMoveToTrash: (Boolean) -> Unit,
+    onToggleIncludeCompressed: (Boolean) -> Unit,
+    onToggleIncludeVideos: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("清理策略与安全设置") },
+        containerColor = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(22.dp),
+        title = { Text("扫描与清理设置", fontWeight = FontWeight.Bold) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "自动保留策略",
+                    text = "分组排序",
                     style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold
-                )
-                KeepStrategy.entries.forEach { strategy ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { onSelectKeepStrategy(strategy) }
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RadioButton(
-                            selected = strategy == keepStrategy,
-                            onClick = { onSelectKeepStrategy(strategy) }
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Column {
-                            Text(strategy.label, style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                text = strategy.description,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-
-                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-
-                Text(
-                    text = "分组排序方式",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.SemiBold
                 )
                 GroupSortOrder.entries.forEach { order ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(RoundedCornerShape(10.dp))
                             .clickable { onSelectSortOrder(order) }
                             .padding(vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -1689,7 +1742,49 @@ private fun StrategySettingsDialog(
                     }
                 }
 
-                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("扫描包含压缩与跨元数据副本", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = "下次扫描时生效，自动排除连拍",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = includeCompressed,
+                        onCheckedChange = onToggleIncludeCompressed
+                    )
+                }
+
+                HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("包含重复视频", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = "扫描相册中的重复视频文件与压缩视频副本",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = includeVideos,
+                        onCheckedChange = onToggleIncludeVideos
+                    )
+                }
+
+                HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1707,10 +1802,10 @@ private fun StrategySettingsDialog(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Column {
-                            Text("移入本应用回收站（推荐）", style = MaterialTheme.typography.bodyMedium)
+                            Text("移入应用回收站（推荐）", style = MaterialTheme.typography.bodyMedium)
                             Text(
-                                text = "先无损备份再删原副本，可在右上角回收站恢复或彻底清空",
-                                style = MaterialTheme.typography.bodySmall,
+                                text = "先无损备份再删原副本，防止误删",
+                                style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
@@ -1723,7 +1818,7 @@ private fun StrategySettingsDialog(
             }
         },
         confirmButton = {
-            Button(onClick = onDismiss) {
+            Button(onClick = onDismiss, shape = RoundedCornerShape(12.dp)) {
                 Text("完成")
             }
         }
@@ -1731,24 +1826,21 @@ private fun StrategySettingsDialog(
 }
 
 private fun scanPhaseTitle(progress: ScanProgress): String = when (progress.phase) {
-    ScanPhase.QUERYING_MEDIASTORE -> "正在读取相册照片列表…"
-    ScanPhase.GROUPING_BY_SIZE -> "正在按文件大小快速筛选…"
-    ScanPhase.HASHING_CANDIDATES -> "正在校验文件 SHA-256 哈希…"
+    ScanPhase.QUERYING_MEDIASTORE -> "正在读取相册照片…"
+    ScanPhase.GROUPING_BY_SIZE -> "正在快速初筛重复文件…"
+    ScanPhase.HASHING_CANDIDATES -> "正在精确比对文件内容…"
+    ScanPhase.ANALYZING_SIMILAR_FRAMES -> "正在识别压缩图与防连拍校验…"
     else -> "正在处理…"
 }
 
 private fun buildScanDetailText(progress: ScanProgress): String {
     return when (progress.phase) {
-        ScanPhase.QUERYING_MEDIASTORE -> "正在向系统图库查询非回收站照片"
-        ScanPhase.GROUPING_BY_SIZE -> "已读取 ${progress.totalPhotosInLibrary} 张照片，正在比对字节大小"
+        ScanPhase.QUERYING_MEDIASTORE -> "正在读取设备图库照片信息"
+        ScanPhase.GROUPING_BY_SIZE -> "已读取 ${progress.totalPhotosInLibrary} 张照片"
         ScanPhase.HASHING_CANDIDATES ->
-            "共 ${progress.totalPhotosInLibrary} 张照片 · 仅需校验 ${progress.candidateCount} 张同体积候选图（已完成 ${progress.hashedCount}/${progress.candidateCount}）"
+            "共 ${progress.totalPhotosInLibrary} 张 · 正在校验 ${progress.hashedCount}/${progress.candidateCount} 张候选图"
+        ScanPhase.ANALYZING_SIMILAR_FRAMES ->
+            "正在提取防连拍同源帧特征（${progress.visualAnalyzedCount}/${progress.visualTotalCount}）"
         else -> ""
     }
-}
-
-private fun shortFolderLabel(photo: PhotoItem): String {
-    if (photo.isCameraFolder) return "相机原图"
-    val clean = photo.relativePath.trim('/').substringAfterLast('/', "")
-    return clean.ifBlank { photo.bucketName.ifBlank { "相册" } }
 }

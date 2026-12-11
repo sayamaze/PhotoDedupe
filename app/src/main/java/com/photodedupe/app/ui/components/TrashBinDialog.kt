@@ -1,6 +1,5 @@
 package com.photodedupe.app.ui.components
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -27,10 +26,9 @@ import androidx.compose.material.icons.outlined.RestoreFromTrash
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -40,6 +38,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -59,6 +58,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.photodedupe.app.data.AppTrashManager
 import com.photodedupe.app.data.TrashedPhotoEntry
+import com.photodedupe.app.engine.PhotoNameAndTimeAnalyzer
 import com.photodedupe.app.ui.formatBytes
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -84,12 +84,13 @@ fun TrashBinDialog(
         )
     ) {
         Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
             topBar = {
                 TopAppBar(
                     title = {
                         Column {
                             Text(
-                                text = "应用回收站（${entries.size}）",
+                                text = "回收站（${entries.size}）",
                                 style = MaterialTheme.typography.titleLarge,
                                 fontWeight = FontWeight.Bold
                             )
@@ -111,45 +112,65 @@ fun TrashBinDialog(
                                 contentDescription = "关闭回收站"
                             )
                         }
-                    }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background
+                    )
                 )
             },
             bottomBar = {
                 if (entries.isNotEmpty()) {
-                    Surface(tonalElevation = 6.dp, shadowElevation = 6.dp) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .navigationBarsPadding()
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            FilledTonalButton(
-                                onClick = onRestoreAll,
-                                enabled = !isBusy,
-                                modifier = Modifier.weight(1f)
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shadowElevation = 8.dp
+                    ) {
+                        Column {
+                            HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .navigationBarsPadding()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.RestoreFromTrash,
-                                    contentDescription = null
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("全部恢复")
-                            }
-                            Button(
-                                onClick = { showEmptyConfirm = true },
-                                enabled = !isBusy,
-                                modifier = Modifier.weight(1f),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.error
-                                )
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.DeleteForever,
-                                    contentDescription = null
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("清空回收站")
+                                FilledTonalButton(
+                                    onClick = onRestoreAll,
+                                    enabled = !isBusy,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(46.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.RestoreFromTrash,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("全部恢复")
+                                }
+                                Button(
+                                    onClick = { showEmptyConfirm = true },
+                                    enabled = !isBusy,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(46.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.error
+                                    )
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.DeleteForever,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("清空回收站")
+                                }
                             }
                         }
                     }
@@ -168,8 +189,8 @@ fun TrashBinDialog(
                         Icon(
                             imageVector = Icons.Outlined.RestoreFromTrash,
                             contentDescription = null,
-                            modifier = Modifier.size(56.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                            modifier = Modifier.size(52.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
                         )
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
@@ -179,7 +200,7 @@ fun TrashBinDialog(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "在本应用中清理的重复照片会先无损存放在这里，确认无误后再彻底清空释放空间。",
+                            text = "清理的重复照片会先无损暂存于此，确认无误后再彻底清空释放空间。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -210,6 +231,8 @@ fun TrashBinDialog(
     if (showEmptyConfirm) {
         AlertDialog(
             onDismissRequest = { showEmptyConfirm = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(22.dp),
             icon = {
                 Icon(
                     imageVector = Icons.Outlined.DeleteForever,
@@ -217,7 +240,7 @@ fun TrashBinDialog(
                     tint = MaterialTheme.colorScheme.error
                 )
             },
-            title = { Text("确认彻底清空回收站？") },
+            title = { Text("确认彻底清空回收站？", fontWeight = FontWeight.Bold) },
             text = {
                 Text("将永久删除回收站中的 ${entries.size} 张照片，立即释放 ${formatBytes(totalBytes)} 存储空间，此操作不可恢复。")
             },
@@ -227,6 +250,7 @@ fun TrashBinDialog(
                         showEmptyConfirm = false
                         onEmptyAll()
                     },
+                    shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error
                     )
@@ -254,11 +278,14 @@ private fun TrashPhotoItemCard(
     val thumb by produceState<ImageBitmap?>(initialValue = null, key1 = entry.trashId) {
         value = trashManager.loadTrashThumbnail(entry, maxSidePx = 280)?.asImageBitmap()
     }
+    val simplifiedFolder = remember(entry.originalRelativePath, entry.originalBucketName) {
+        PhotoNameAndTimeAnalyzer.simplifyAlbumName(entry.originalRelativePath, entry.originalBucketName)
+    }
 
-    Card(
+    Surface(
         modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface
     ) {
         Row(
             modifier = Modifier
@@ -269,7 +296,7 @@ private fun TrashPhotoItemCard(
             Box(
                 modifier = Modifier
                     .size(72.dp)
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(RoundedCornerShape(12.dp))
                     .background(MaterialTheme.colorScheme.surfaceVariant),
                 contentAlignment = Alignment.Center
             ) {
@@ -302,14 +329,14 @@ private fun TrashPhotoItemCard(
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "原目录：${entry.displayFolder}",
+                    text = "$simplifiedFolder · ${formatBytes(entry.sizeBytes)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "${formatBytes(entry.sizeBytes)} · 移入时间 ${formatDateTime(entry.trashedAtMillis)}",
+                    text = "移入时间 ${formatDateTime(entry.trashedAtMillis)}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -318,6 +345,7 @@ private fun TrashPhotoItemCard(
                     OutlinedButton(
                         onClick = onRestore,
                         enabled = !isBusy,
+                        shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                     ) {
                         Text("恢复原相册", style = MaterialTheme.typography.labelMedium)

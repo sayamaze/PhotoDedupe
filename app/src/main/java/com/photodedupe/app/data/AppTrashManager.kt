@@ -5,6 +5,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.MediaStore
 import com.photodedupe.app.model.PhotoItem
@@ -29,7 +30,9 @@ data class TrashedPhotoEntry(
     val width: Int,
     val height: Int,
     val dateTakenMillis: Long,
-    val trashedAtMillis: Long
+    val trashedAtMillis: Long,
+    val isVideo: Boolean = false,
+    val durationMillis: Long = 0L
 ) {
     val displayFolder: String
         get() = originalRelativePath.trim('/').ifBlank { originalBucketName.ifBlank { "Pictures" } }
@@ -82,7 +85,9 @@ class AppTrashManager(private val context: Context) {
                         width = obj.optInt("width", 0),
                         height = obj.optInt("height", 0),
                         dateTakenMillis = obj.optLong("dateTakenMillis", 0L),
-                        trashedAtMillis = obj.optLong("trashedAtMillis", System.currentTimeMillis())
+                        trashedAtMillis = obj.optLong("trashedAtMillis", System.currentTimeMillis()),
+                        isVideo = obj.optBoolean("isVideo", false),
+                        durationMillis = obj.optLong("durationMillis", 0L)
                     )
                 )
             }
@@ -129,7 +134,9 @@ class AppTrashManager(private val context: Context) {
                             width = item.width,
                             height = item.height,
                             dateTakenMillis = item.effectiveTimestampMillis,
-                            trashedAtMillis = now
+                            trashedAtMillis = now,
+                            isVideo = item.isVideo,
+                            durationMillis = item.durationMillis
                         )
                     )
                 } else {
@@ -177,19 +184,30 @@ class AppTrashManager(private val context: Context) {
             }
 
             val relativePath = normalizeRelativePath(entry.originalRelativePath)
+            val targetCollection = if (entry.isVideo) {
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            } else {
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            }
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, entry.originalDisplayName)
-                put(MediaStore.MediaColumns.MIME_TYPE, entry.mimeType.ifBlank { "image/jpeg" })
+                put(
+                    MediaStore.MediaColumns.MIME_TYPE,
+                    entry.mimeType.ifBlank { if (entry.isVideo) "video/mp4" else "image/jpeg" }
+                )
                 put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
                 if (entry.dateTakenMillis > 0L) {
-                    put(MediaStore.Images.Media.DATE_TAKEN, entry.dateTakenMillis)
+                    put(MediaStore.MediaColumns.DATE_TAKEN, entry.dateTakenMillis)
+                }
+                if (entry.isVideo && entry.durationMillis > 0L) {
+                    put(MediaStore.Video.Media.DURATION, entry.durationMillis)
                 }
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
 
             val ok = runCatching {
                 val insertedUri = contentResolver.insert(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    targetCollection,
                     values
                 ) ?: return@runCatching false
 
@@ -247,6 +265,22 @@ class AppTrashManager(private val context: Context) {
         withContext(Dispatchers.IO) {
             val file = File(trashDir, entry.backupFileName)
             if (!file.exists()) return@withContext null
+            if (entry.isVideo) {
+                val retriever = MediaMetadataRetriever()
+                return@withContext try {
+                    retriever.setDataSource(file.absolutePath)
+                    retriever.getScaledFrameAtTime(
+                        -1L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        maxSidePx,
+                        maxSidePx
+                    ) ?: retriever.getFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    runCatching { retriever.release() }
+                }
+            }
             runCatching {
                 val source = ImageDecoder.createSource(file)
                 ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
@@ -279,6 +313,8 @@ class AppTrashManager(private val context: Context) {
                     put("height", entry.height)
                     put("dateTakenMillis", entry.dateTakenMillis)
                     put("trashedAtMillis", entry.trashedAtMillis)
+                    put("isVideo", entry.isVideo)
+                    put("durationMillis", entry.durationMillis)
                 }
             )
         }

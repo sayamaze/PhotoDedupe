@@ -1,78 +1,90 @@
 package com.photodedupe.app.ui.theme
 
-import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 
-private val LightColors = lightColorScheme(
-    primary = Color(0xFF006A6A),
+/**
+ * Apple HIG / iOS Photos 风格色彩系统：
+ * 浅色模式采用经典分组浅灰基底 (#F2F2F7) + 纯白内嵌圆角卡片 (#FFFFFF) + 克制的 Apple Blue (#007AFF)；
+ * 深色模式采用纯黑基底 (#000000) + 分层深灰卡片 (#1C1C1E / #2C2C2E)。
+ */
+object ApplePalette {
+    val SystemBlueLight = Color(0xFF007AFF)
+    val SystemBlueDark = Color(0xFF0A84FF)
+    val SystemGreenLight = Color(0xFF34C759)
+    val SystemGreenDark = Color(0xFF30D158)
+    val SystemRedLight = Color(0xFFFF3B30)
+    val SystemRedDark = Color(0xFFFF453A)
+    val SystemOrangeLight = Color(0xFFFF9500)
+    val SystemOrangeDark = Color(0xFFFF9F0A)
+    val SystemIndigoLight = Color(0xFF5856D6)
+    val SystemIndigoDark = Color(0xFF5E5CE6)
+}
+
+private val AppleLightColors = lightColorScheme(
+    primary = ApplePalette.SystemBlueLight,
     onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFF9CF1F0),
-    onPrimaryContainer = Color(0xFF002020),
-    secondary = Color(0xFF4A6363),
+    primaryContainer = Color(0xFFE8F2FF),
+    onPrimaryContainer = Color(0xFF004A99),
+    secondary = ApplePalette.SystemGreenLight,
     onSecondary = Color(0xFFFFFFFF),
-    secondaryContainer = Color(0xFFCCE8E7),
-    onSecondaryContainer = Color(0xFF051F1F),
-    tertiary = Color(0xFF4B607C),
+    secondaryContainer = Color(0xFFE9F8EE),
+    onSecondaryContainer = Color(0xFF145E2A),
+    tertiary = ApplePalette.SystemIndigoLight,
     onTertiary = Color(0xFFFFFFFF),
-    tertiaryContainer = Color(0xFFD3E4FF),
-    onTertiaryContainer = Color(0xFF041C35),
-    error = Color(0xFFBA1A1A),
-    errorContainer = Color(0xFFFFDAD6),
-    onErrorContainer = Color(0xFF410002),
-    background = Color(0xFFF4FBFA),
-    onBackground = Color(0xFF161D1D),
-    surface = Color(0xFFF4FBFA),
-    onSurface = Color(0xFF161D1D),
-    surfaceVariant = Color(0xFFDAE5E4),
-    onSurfaceVariant = Color(0xFF3F4948)
+    tertiaryContainer = Color(0xFFEEEDFC),
+    onTertiaryContainer = Color(0xFF2E2C8A),
+    error = ApplePalette.SystemRedLight,
+    onError = Color(0xFFFFFFFF),
+    errorContainer = Color(0xFFFFECEB),
+    onErrorContainer = Color(0xFF9E1A14),
+    background = Color(0xFFF2F2F7),
+    onBackground = Color(0xFF1C1C1E),
+    surface = Color(0xFFFFFFFF),
+    onSurface = Color(0xFF1C1C1E),
+    surfaceVariant = Color(0xFFE5E5EA),
+    onSurfaceVariant = Color(0xFF6E6E73),
+    outline = Color(0xFFC7C7CC),
+    outlineVariant = Color(0xFFE5E5EA)
 )
 
-private val DarkColors = darkColorScheme(
-    primary = Color(0xFF80D5D4),
-    onPrimary = Color(0xFF003737),
-    primaryContainer = Color(0xFF004F4F),
-    onPrimaryContainer = Color(0xFF9CF1F0),
-    secondary = Color(0xFFB0CCCB),
-    onSecondary = Color(0xFF1B3534),
-    secondaryContainer = Color(0xFF324B4B),
-    onSecondaryContainer = Color(0xFFCCE8E7),
-    tertiary = Color(0xFFB3C8E8),
-    onTertiary = Color(0xFF1C314B),
-    tertiaryContainer = Color(0xFF334863),
-    onTertiaryContainer = Color(0xFFD3E4FF),
-    error = Color(0xFFFFB4AB),
-    errorContainer = Color(0xFF93000A),
-    onErrorContainer = Color(0xFFFFDAD6),
-    background = Color(0xFF0E1515),
-    onBackground = Color(0xFFDDE4E3),
-    surface = Color(0xFF0E1515),
-    onSurface = Color(0xFFDDE4E3),
-    surfaceVariant = Color(0xFF3F4948),
-    onSurfaceVariant = Color(0xFFBEC9C8)
+private val AppleDarkColors = darkColorScheme(
+    primary = ApplePalette.SystemBlueDark,
+    onPrimary = Color(0xFFFFFFFF),
+    primaryContainer = Color(0xFF0C2A4D),
+    onPrimaryContainer = Color(0xFF8CC5FF),
+    secondary = ApplePalette.SystemGreenDark,
+    onSecondary = Color(0xFF00210A),
+    secondaryContainer = Color(0xFF12361D),
+    onSecondaryContainer = Color(0xFF8CEBA6),
+    tertiary = ApplePalette.SystemIndigoDark,
+    onTertiary = Color(0xFFFFFFFF),
+    tertiaryContainer = Color(0xFF232257),
+    onTertiaryContainer = Color(0xFFC2C0FF),
+    error = ApplePalette.SystemRedDark,
+    onError = Color(0xFFFFFFFF),
+    errorContainer = Color(0xFF471513),
+    onErrorContainer = Color(0xFFFFA59E),
+    background = Color(0xFF000000),
+    onBackground = Color(0xFFFFFFFF),
+    surface = Color(0xFF1C1C1E),
+    onSurface = Color(0xFFFFFFFF),
+    surfaceVariant = Color(0xFF2C2C2E),
+    onSurfaceVariant = Color(0xFF98989D),
+    outline = Color(0xFF48484A),
+    outlineVariant = Color(0xFF38383A)
 )
 
 @Composable
 fun PhotoDedupeTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
-    dynamicColor: Boolean = true,
     content: @Composable () -> Unit
 ) {
-    val context = LocalContext.current
-    val colorScheme = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        }
-        darkTheme -> DarkColors
-        else -> LightColors
-    }
+    val colorScheme = if (darkTheme) AppleDarkColors else AppleLightColors
 
     MaterialTheme(
         colorScheme = colorScheme,
