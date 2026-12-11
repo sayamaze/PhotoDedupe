@@ -5,11 +5,19 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
+import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.StatFs
+import android.os.SystemClock
 import android.provider.MediaStore
+import com.photodedupe.app.engine.PerceptualFrameMatcher
+import com.photodedupe.app.engine.PhotoFrameSample
+import com.photodedupe.app.engine.PhotoNameAndTimeAnalyzer
 import com.photodedupe.app.model.PhotoItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -18,6 +26,21 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.UUID
 import kotlin.math.max
+
+data class TrashBackupProgress(
+    val completedFiles: Int,
+    val totalFiles: Int,
+    val copiedBytes: Long,
+    val totalBytes: Long,
+    val currentFileName: String
+) {
+    val fraction: Float
+        get() = when {
+            totalBytes > 0L -> (copiedBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+            totalFiles > 0 -> (completedFiles.toFloat() / totalFiles.toFloat()).coerceIn(0f, 1f)
+            else -> 0f
+        }
+}
 
 data class TrashedPhotoEntry(
     val trashId: String,
@@ -32,11 +55,20 @@ data class TrashedPhotoEntry(
     val dateTakenMillis: Long,
     val trashedAtMillis: Long,
     val isVideo: Boolean = false,
-    val durationMillis: Long = 0L
+    val durationMillis: Long = 0L,
+    val counterpartKeptId: Long? = null
 ) {
     val displayFolder: String
         get() = originalRelativePath.trim('/').ifBlank { originalBucketName.ifBlank { "Pictures" } }
 }
+
+data class TrashBackupMetadata(
+    val hasLocation: Boolean = false,
+    val hasCameraExif: Boolean = false,
+    val cameraModel: String? = null,
+    val exifTagCount: Int = 0,
+    val exifDateTimeMillis: Long? = null
+)
 
 /**
  * 本应用内置隔离回收站管理器：
@@ -87,7 +119,8 @@ class AppTrashManager(private val context: Context) {
                         dateTakenMillis = obj.optLong("dateTakenMillis", 0L),
                         trashedAtMillis = obj.optLong("trashedAtMillis", System.currentTimeMillis()),
                         isVideo = obj.optBoolean("isVideo", false),
-                        durationMillis = obj.optLong("durationMillis", 0L)
+                        durationMillis = obj.optLong("durationMillis", 0L),
+                        counterpartKeptId = if (obj.has("counterpartKeptId")) obj.optLong("counterpartKeptId") else null
                     )
                 )
             }
@@ -96,54 +129,147 @@ class AppTrashManager(private val context: Context) {
     }
 
     /**
-     * 第一阶段：将待清理照片无损备份到隔离回收站目录（尚未写入索引，待系统删除确认后提交）。
+     * 查询应用回收站所在分区的可用存储空间（字节），用于在备份超大文件（如十余 GB）前做空间预检。
      */
-    suspend fun stageBackupForItems(items: List<PhotoItem>): List<TrashedPhotoEntry> =
+    fun getAvailableStorageBytes(): Long {
+        return runCatching {
+            StatFs(trashDir.absolutePath).availableBytes
+        }.getOrDefault(Long.MAX_VALUE)
+    }
+
+    /**
+     * 清理未提交到回收站索引的残留临时 .img 备份文件（例如中途被系统杀进程或异常中断遗留的大文件）。
+     */
+    suspend fun cleanupOrphanTempFiles(): Int = withContext(Dispatchers.IO) {
+        val committedNames = loadTrashedEntries().mapTo(HashSet()) { it.backupFileName }
+        var removed = 0
+        trashDir.listFiles()?.forEach { file ->
+            if (file.isFile && file.name.endsWith(".img") && file.name !in committedNames) {
+                if (file.delete()) removed++
+            }
+        }
+        removed
+    }
+
+    /**
+     * 第一阶段：将待清理照片/视频无损备份到隔离回收站目录，实时汇报字节级与文件数进度，支持随时取消并自动回滚清理。
+     */
+    suspend fun stageBackupForItems(
+        items: List<PhotoItem>,
+        keptIdByDeletedId: Map<Long, Long> = emptyMap(),
+        onProgress: (TrashBackupProgress) -> Unit = {}
+    ): List<TrashedPhotoEntry> =
         withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
             val staged = mutableListOf<TrashedPhotoEntry>()
-            for (item in items) {
-                val trashId = UUID.randomUUID().toString()
-                val backupName = "$trashId.img"
-                val destFile = File(trashDir, backupName)
-                val baseUri = Uri.parse(item.contentUri)
-                val originalUri = runCatching { MediaStore.setRequireOriginal(baseUri) }.getOrDefault(baseUri)
+            val totalFiles = items.size
+            val totalBytes = items.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+            var copiedBytes = 0L
+            var completedFiles = 0
+            var lastEmitMs = 0L
+            val buffer = ByteArray(128 * 1024)
 
-                val copied = runCatching {
-                    val input = runCatching { contentResolver.openInputStream(originalUri) }.getOrNull()
-                        ?: contentResolver.openInputStream(baseUri)
-                        ?: return@runCatching false
-                    input.use { src ->
-                        FileOutputStream(destFile).use { dst ->
-                            src.copyTo(dst, bufferSize = 64 * 1024)
-                        }
-                    }
-                    destFile.exists() && destFile.length() > 0L
-                }.getOrDefault(false)
-
-                if (copied) {
-                    staged.add(
-                        TrashedPhotoEntry(
-                            trashId = trashId,
-                            backupFileName = backupName,
-                            originalDisplayName = item.displayName,
-                            originalRelativePath = item.relativePath.ifBlank { "Pictures/" },
-                            originalBucketName = item.bucketName.ifBlank { "Pictures" },
-                            mimeType = item.mimeType.ifBlank { "image/jpeg" },
-                            sizeBytes = destFile.length(),
-                            width = item.width,
-                            height = item.height,
-                            dateTakenMillis = item.effectiveTimestampMillis,
-                            trashedAtMillis = now,
-                            isVideo = item.isVideo,
-                            durationMillis = item.durationMillis
-                        )
+            if (items.isNotEmpty()) {
+                onProgress(
+                    TrashBackupProgress(
+                        completedFiles = 0,
+                        totalFiles = totalFiles,
+                        copiedBytes = 0L,
+                        totalBytes = totalBytes,
+                        currentFileName = items.first().displayName
                     )
-                } else {
-                    destFile.delete()
-                }
+                )
             }
-            staged
+
+            try {
+                for (item in items) {
+                    ensureActive()
+                    val trashId = UUID.randomUUID().toString()
+                    val backupName = "$trashId.img"
+                    val destFile = File(trashDir, backupName)
+                    val baseUri = Uri.parse(item.contentUri)
+                    val originalUri = runCatching { MediaStore.setRequireOriginal(baseUri) }.getOrDefault(baseUri)
+
+                    val copied = try {
+                        val input = runCatching { contentResolver.openInputStream(originalUri) }.getOrNull()
+                            ?: contentResolver.openInputStream(baseUri)
+                        if (input == null) {
+                            false
+                        } else {
+                            input.use { src ->
+                                FileOutputStream(destFile).use { dst ->
+                                    while (true) {
+                                        ensureActive()
+                                        val read = src.read(buffer)
+                                        if (read <= 0) break
+                                        dst.write(buffer, 0, read)
+                                        copiedBytes += read
+                                        val nowMs = SystemClock.elapsedRealtime()
+                                        if (nowMs - lastEmitMs >= 100L) {
+                                            lastEmitMs = nowMs
+                                            onProgress(
+                                                TrashBackupProgress(
+                                                    completedFiles = completedFiles,
+                                                    totalFiles = totalFiles,
+                                                    copiedBytes = copiedBytes.coerceAtMost(totalBytes),
+                                                    totalBytes = totalBytes,
+                                                    currentFileName = item.displayName
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            destFile.exists() && destFile.length() > 0L
+                        }
+                    } catch (ce: CancellationException) {
+                        destFile.delete()
+                        throw ce
+                    } catch (_: Throwable) {
+                        destFile.delete()
+                        false
+                    }
+
+                    if (copied) {
+                        staged.add(
+                            TrashedPhotoEntry(
+                                trashId = trashId,
+                                backupFileName = backupName,
+                                originalDisplayName = item.displayName,
+                                originalRelativePath = item.relativePath.ifBlank { "Pictures/" },
+                                originalBucketName = item.bucketName.ifBlank { "Pictures" },
+                                mimeType = item.mimeType.ifBlank { "image/jpeg" },
+                                sizeBytes = destFile.length(),
+                                width = item.width,
+                                height = item.height,
+                                dateTakenMillis = item.effectiveTimestampMillis,
+                                trashedAtMillis = now,
+                                isVideo = item.isVideo,
+                                durationMillis = item.durationMillis,
+                                counterpartKeptId = keptIdByDeletedId[item.id]
+                            )
+                        )
+                        completedFiles++
+                        lastEmitMs = SystemClock.elapsedRealtime()
+                        onProgress(
+                            TrashBackupProgress(
+                                completedFiles = completedFiles,
+                                totalFiles = totalFiles,
+                                copiedBytes = copiedBytes.coerceAtMost(totalBytes),
+                                totalBytes = totalBytes,
+                                currentFileName = item.displayName
+                            )
+                        )
+                    } else {
+                        destFile.delete()
+                    }
+                }
+                staged
+            } catch (ce: CancellationException) {
+                // 用户取消时立即清理已产生的临时备份，不留垃圾文件
+                staged.forEach { entry -> runCatching { File(trashDir, entry.backupFileName).delete() } }
+                throw ce
+            }
         }
 
     /**
@@ -297,6 +423,148 @@ class AppTrashManager(private val context: Context) {
             }.getOrNull()
         }
 
+    /**
+     * 直接读取回收站无损备份文件的 EXIF 拍摄参数与 GPS 地点信息（兼容历史存量回收站文件）。
+     */
+    fun readBackupMetadata(entry: TrashedPhotoEntry): TrashBackupMetadata {
+        val file = File(trashDir, entry.backupFileName)
+        if (!file.exists()) return TrashBackupMetadata()
+        if (entry.isVideo) {
+            val retriever = MediaMetadataRetriever()
+            return try {
+                retriever.setDataSource(file.absolutePath)
+                val locRaw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_LOCATION)
+                val parsedLoc = MediaStorePhotoRepository.parseIso6709Location(locRaw)
+                val hasGps = parsedLoc != null && !(parsedLoc.first == 0.0 && parsedLoc.second == 0.0)
+                val dateRaw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE)
+                val parsedDate = MediaStorePhotoRepository.parseVideoMetadataDate(dateRaw)
+                val bitrate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)
+                val frameRate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
+                val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                var metaCount = 0
+                if (hasGps) metaCount += 2
+                if (parsedDate != null) metaCount += 2
+                if (!bitrate.isNullOrBlank()) metaCount++
+                if (!frameRate.isNullOrBlank()) metaCount++
+                if (!rotation.isNullOrBlank()) metaCount++
+                TrashBackupMetadata(
+                    hasLocation = hasGps,
+                    hasCameraExif = parsedDate != null,
+                    cameraModel = null,
+                    exifTagCount = metaCount,
+                    exifDateTimeMillis = parsedDate
+                )
+            } catch (_: Throwable) {
+                TrashBackupMetadata()
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }
+
+        return runCatching {
+            val exif = ExifInterface(file.absolutePath)
+            val latLong = FloatArray(2)
+            @Suppress("DEPRECATION")
+            val hasGps = exif.getLatLong(latLong) && !(latLong[0] == 0f && latLong[1] == 0f)
+            val make = exif.getAttribute(ExifInterface.TAG_MAKE)?.trim().orEmpty()
+            val model = exif.getAttribute(ExifInterface.TAG_MODEL)?.trim().orEmpty()
+            val dateOriginal = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)?.trim()
+                ?: exif.getAttribute(ExifInterface.TAG_DATETIME_DIGITIZED)?.trim()
+            val subSecOriginal = exif.getAttribute(ExifInterface.TAG_SUBSEC_TIME_ORIGINAL)?.trim()
+                ?: exif.getAttribute(ExifInterface.TAG_SUBSEC_TIME_DIGITIZED)?.trim()
+            val parsedExifMillis = PhotoNameAndTimeAnalyzer.parseExifDateTimeMillis(dateOriginal, subSecOriginal)
+            val cameraLabel = listOf(make, model).filter { it.isNotEmpty() }.distinct().joinToString(" ").ifBlank { null }
+            val hasCamera = cameraLabel != null || !dateOriginal.isNullOrEmpty()
+
+            val lensModel = exif.getAttribute("LensModel")?.trim().orEmpty()
+            val aperture = exif.getAttribute(ExifInterface.TAG_F_NUMBER)?.trim()
+                ?: exif.getAttribute(ExifInterface.TAG_APERTURE_VALUE)?.trim()
+            val exposureTime = exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)?.trim()
+            val iso = exif.getAttribute("PhotographicSensitivity")?.trim()
+                ?: @Suppress("DEPRECATION") exif.getAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS)?.trim()
+            val focalLength = exif.getAttribute(ExifInterface.TAG_FOCAL_LENGTH)?.trim()
+            val exposureBias = exif.getAttribute(ExifInterface.TAG_EXPOSURE_BIAS_VALUE)?.trim()
+            val flash = exif.getAttribute(ExifInterface.TAG_FLASH)?.trim()
+            val whiteBalance = exif.getAttribute(ExifInterface.TAG_WHITE_BALANCE)?.trim()
+            val colorSpace = exif.getAttribute(ExifInterface.TAG_COLOR_SPACE)?.trim()
+
+            var exifCount = 0
+            if (make.isNotEmpty()) exifCount++
+            if (model.isNotEmpty()) exifCount++
+            if (lensModel.isNotEmpty()) exifCount++
+            if (!dateOriginal.isNullOrEmpty()) exifCount++
+            if (!aperture.isNullOrEmpty()) exifCount++
+            if (!exposureTime.isNullOrEmpty()) exifCount++
+            if (!iso.isNullOrEmpty()) exifCount++
+            if (!focalLength.isNullOrEmpty()) exifCount++
+            if (!exposureBias.isNullOrEmpty()) exifCount++
+            if (!flash.isNullOrEmpty()) exifCount++
+            if (!whiteBalance.isNullOrEmpty()) exifCount++
+            if (!colorSpace.isNullOrEmpty()) exifCount++
+            if (hasGps) exifCount++
+
+            TrashBackupMetadata(
+                hasLocation = hasGps,
+                hasCameraExif = hasCamera,
+                cameraModel = cameraLabel,
+                exifTagCount = exifCount,
+                exifDateTimeMillis = parsedExifMillis
+            )
+        }.getOrDefault(TrashBackupMetadata())
+    }
+
+    /**
+     * 从回收站备份文件解码 48x48 YCbCr 采样网格，用于在无 counterpartKeptId 时精准回溯相册中保留的同源副本。
+     */
+    fun decodeBackupFrameSample48(entry: TrashedPhotoEntry): PhotoFrameSample? {
+        val file = File(trashDir, entry.backupFileName)
+        if (!file.exists()) return null
+        val rawBitmap = if (entry.isVideo) {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(file.absolutePath)
+                retriever.getScaledFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 96, 96)
+                    ?: retriever.getFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            } catch (_: Throwable) {
+                null
+            } finally {
+                runCatching { retriever.release() }
+            }
+        } else {
+            runCatching {
+                val source = ImageDecoder.createSource(file)
+                ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+                    decoder.setTargetSize(48, 48)
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                }
+            }.getOrNull()
+        } ?: return null
+
+        var scaled: Bitmap? = null
+        var softwareBmp: Bitmap? = null
+        return try {
+            val target = if (rawBitmap.width == 48 && rawBitmap.height == 48) {
+                rawBitmap
+            } else {
+                Bitmap.createScaledBitmap(rawBitmap, 48, 48, true).also { scaled = it }
+            }
+            val readable = if (target.config == Bitmap.Config.ARGB_8888) {
+                target
+            } else {
+                target.copy(Bitmap.Config.ARGB_8888, false).also { softwareBmp = it }
+            }
+            val pixels = IntArray(48 * 48)
+            readable.getPixels(pixels, 0, 48, 0, 0, 48, 48)
+            PerceptualFrameMatcher.fromArgbPixels(pixels)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            softwareBmp?.recycle()
+            scaled?.recycle()
+            rawBitmap.recycle()
+        }
+    }
+
     private fun saveIndex(entries: List<TrashedPhotoEntry>) {
         val arr = JSONArray()
         for (entry in entries) {
@@ -315,6 +583,9 @@ class AppTrashManager(private val context: Context) {
                     put("trashedAtMillis", entry.trashedAtMillis)
                     put("isVideo", entry.isVideo)
                     put("durationMillis", entry.durationMillis)
+                    if (entry.counterpartKeptId != null) {
+                        put("counterpartKeptId", entry.counterpartKeptId)
+                    }
                 }
             )
         }

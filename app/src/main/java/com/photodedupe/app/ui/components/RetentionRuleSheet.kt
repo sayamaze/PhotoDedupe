@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.DriveFileRenameOutline
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.HighQuality
@@ -94,14 +95,28 @@ fun RetentionRuleBottomSheet(
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 20.dp)
         ) {
-            // 顶部标题区
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onBackground
-            )
-            Spacer(modifier = Modifier.height(4.dp))
+            // 顶部标题区 + 一键恢复默认
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = {
+                        config = RetentionPipelineConfig(preferredAlbums = config.preferredAlbums)
+                    }
+                ) {
+                    Text("恢复默认", style = MaterialTheme.typography.labelLarge)
+                }
+            }
+            Spacer(modifier = Modifier.height(2.dp))
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
@@ -279,6 +294,7 @@ private fun DimensionRuleRow(
 ) {
     val icon: ImageVector = when (rule.type) {
         RetentionDimensionType.LOCATION -> Icons.Outlined.LocationOn
+        RetentionDimensionType.EXIF_RICHNESS -> Icons.Outlined.CameraAlt
         RetentionDimensionType.ALBUM -> Icons.Outlined.Folder
         RetentionDimensionType.NAMING -> Icons.Outlined.DriveFileRenameOutline
         RetentionDimensionType.TIMESTAMP -> Icons.Outlined.Schedule
@@ -494,7 +510,7 @@ private fun DimensionRuleRow(
                     )
                 }
 
-                RetentionDimensionType.LOCATION -> Unit
+                RetentionDimensionType.LOCATION, RetentionDimensionType.EXIF_RICHNESS -> Unit
             }
         }
     }

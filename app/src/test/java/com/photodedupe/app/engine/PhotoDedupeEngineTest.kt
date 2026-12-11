@@ -2,6 +2,7 @@ package com.photodedupe.app.engine
 
 import com.photodedupe.app.data.CachedMediaFingerprint
 import com.photodedupe.app.data.MediaStorePhotoRepository
+import com.photodedupe.app.data.TrashBackupMetadata
 import com.photodedupe.app.model.DuplicateMatchKind
 import com.photodedupe.app.model.MediaType
 import com.photodedupe.app.model.NamingTier
@@ -18,6 +19,7 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.sin
 
 class PhotoDedupeEngineTest {
@@ -399,10 +401,10 @@ class PhotoDedupeEngineTest {
         val p1 = photo(201L, "DCIM/Camera/", 1024L, 1_746_086_400_000L, "IMG_1.jpg")
         val p2 = photo(202L, "Pictures/旅行/", 1024L, 1_746_086_400_000L, "IMG_1.jpg")
 
-        var openStreamCalls = 0
+        val openStreamCalls = AtomicInteger(0)
         val countingProvider = object : PhotoStreamProvider {
             override fun openStream(item: PhotoItem): InputStream {
-                openStreamCalls++
+                openStreamCalls.incrementAndGet()
                 return ByteArrayInputStream(dupBytes)
             }
         }
@@ -415,7 +417,7 @@ class PhotoDedupeEngineTest {
             fingerprintCache = cache
         )
         assertEquals(1, firstRun.size)
-        assertEquals(2, openStreamCalls)
+        assertEquals(2, openStreamCalls.get())
         assertEquals(2, cache.size)
 
         // 第二次重扫：文件未修改，完全命中增量缓存，0 次磁盘流读取
@@ -425,7 +427,7 @@ class PhotoDedupeEngineTest {
             fingerprintCache = cache
         )
         assertEquals(1, secondRun.size)
-        assertEquals(2, openStreamCalls)
+        assertEquals(2, openStreamCalls.get())
     }
 
     @Test
@@ -437,5 +439,148 @@ class PhotoDedupeEngineTest {
 
         val dateMillis = MediaStorePhotoRepository.parseVideoMetadataDate("20250501T040000.000Z")
         assertTrue(dateMillis != null && dateMillis > 0L)
+    }
+
+    @Test
+    fun `prioritizes richest camera EXIF (e g Canon) and largest file size when EXIF_RICHNESS is enabled`() {
+        val canonOriginal = photo(
+            id = 301L,
+            relativePath = "Download/",
+            sizeBytes = 12_500_000L,
+            dateTakenMillis = 1_746_086_400_000L,
+            displayName = "IMG_8842.JPG"
+        ).copy(
+            hasCameraExif = true,
+            cameraModel = "Canon EOS R5",
+            exifTagCount = 11
+        )
+
+        val strippedCopyInAlbum = photo(
+            id = 302L,
+            relativePath = "Pictures/精选相册/",
+            sizeBytes = 2_400_000L,
+            dateTakenMillis = 1_746_086_400_000L,
+            displayName = "20250501旅行.jpg"
+        ).copy(
+            hasCameraExif = false,
+            cameraModel = null,
+            exifTagCount = 1
+        )
+
+        // 默认顺序中 EXIF_RICHNESS 排在 ALBUM 与 NAMING 之前，直接保留 Canon 原图
+        val defaultDecision = PhotoDedupeEngine.evaluateKeepDecision(
+            listOf(strippedCopyInAlbum, canonOriginal),
+            RetentionPipelineConfig()
+        )
+        assertEquals(301L, defaultDecision.keepId)
+        assertTrue(defaultDecision.reasonBadges.any { it.contains("Canon") })
+
+        // 若用户把 ALBUM 调到 EXIF_RICHNESS 之前，则严格遵循用户顺序保留精选相册
+        val albumFirst = RetentionPipelineConfig(
+            rules = listOf(
+                RetentionDimensionRule(RetentionDimensionType.ALBUM, true),
+                RetentionDimensionRule(RetentionDimensionType.EXIF_RICHNESS, true),
+                RetentionDimensionRule(RetentionDimensionType.LOCATION, true),
+                RetentionDimensionRule(RetentionDimensionType.NAMING, true),
+                RetentionDimensionRule(RetentionDimensionType.TIMESTAMP, true)
+            )
+        )
+        assertEquals(
+            302L,
+            PhotoDedupeEngine.evaluateKeepDecision(listOf(strippedCopyInAlbum, canonOriginal), albumFirst).keepId
+        )
+    }
+
+    @Test
+    fun `trash audit engine flags EXIF degradation, lost location, and larger file deletion accurately`() {
+        val keptWeakCopy = photo(
+            id = 401L,
+            relativePath = "Pictures/WeiXin/",
+            sizeBytes = 1_800_000L,
+            dateTakenMillis = 1_746_086_400_000L,
+            displayName = "mmexport123.jpg"
+        ).copy(
+            hasLocation = false,
+            hasCameraExif = false,
+            exifTagCount = 1
+        )
+
+        val trashedStrongOriginalMeta = TrashBackupMetadata(
+            hasLocation = true,
+            hasCameraExif = true,
+            cameraModel = "Canon EOS R5",
+            exifTagCount = 12
+        )
+
+        val risks = TrashAuditEngine.evaluatePairRisks(
+            trashedSizeBytes = 11_500_000L,
+            trashedMeta = trashedStrongOriginalMeta,
+            keptPhoto = keptWeakCopy
+        )
+        assertEquals(
+            setOf(
+                TrashRiskType.EXIF_DEGRADED,
+                TrashRiskType.LOCATION_LOST,
+                TrashRiskType.LARGER_FILE_DELETED
+            ),
+            risks
+        )
+
+        // 当相册保留的是信息更全、体积更大的原图时，应为 0 风险
+        val keptStrongOriginal = keptWeakCopy.copy(
+            sizeBytes = 11_500_000L,
+            hasLocation = true,
+            hasCameraExif = true,
+            cameraModel = "Canon EOS R5",
+            exifTagCount = 12
+        )
+        val noRisks = TrashAuditEngine.evaluatePairRisks(
+            trashedSizeBytes = 1_800_000L,
+            trashedMeta = TrashBackupMetadata(hasLocation = false, hasCameraExif = false, exifTagCount = 1),
+            keptPhoto = keptStrongOriginal
+        )
+        assertTrue(noRisks.isEmpty())
+    }
+
+    @Test
+    fun `prefers HEIF over JPEG when only format differs even though HEIF is smaller`() {
+        val heifPhoto = photo(
+            id = 501L,
+            relativePath = "DCIM/Camera/",
+            sizeBytes = 1_900_000L,
+            dateTakenMillis = 1_746_086_400_000L,
+            displayName = "IMG_20250501_120000.heic",
+            width = 4032,
+            height = 3024
+        ).copy(mimeType = "image/heic", hasLocation = true, hasCameraExif = true, exifTagCount = 10)
+
+        val jpegPhoto = photo(
+            id = 502L,
+            relativePath = "DCIM/Camera/",
+            sizeBytes = 4_500_000L,
+            dateTakenMillis = 1_746_086_400_000L,
+            displayName = "IMG_20250501_120000.jpg",
+            width = 4032,
+            height = 3024
+        ).copy(mimeType = "image/jpeg", hasLocation = true, hasCameraExif = true, exifTagCount = 10)
+
+        val decision = PhotoDedupeEngine.evaluateKeepDecision(
+            listOf(jpegPhoto, heifPhoto),
+            RetentionPipelineConfig()
+        )
+        assertEquals(501L, decision.keepId)
+        assertTrue(decision.reasonBadges.contains("HEIF格式优先"))
+
+        // 回收站校验：同分辨率下删除 4.5MB JPEG、保留 1.9MB HEIF 不应误报删大留小
+        val risks = TrashAuditEngine.evaluatePairRisks(
+            trashedSizeBytes = jpegPhoto.sizeBytes,
+            trashedMeta = TrashBackupMetadata(hasLocation = true, hasCameraExif = true, exifTagCount = 10),
+            keptPhoto = heifPhoto,
+            trashedDisplayName = jpegPhoto.displayName,
+            trashedMimeType = jpegPhoto.mimeType,
+            trashedWidth = jpegPhoto.width,
+            trashedHeight = jpegPhoto.height
+        )
+        assertTrue(risks.isEmpty())
     }
 }

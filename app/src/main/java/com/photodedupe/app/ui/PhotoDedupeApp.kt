@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -84,6 +85,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.photodedupe.app.data.AppTrashManager
 import com.photodedupe.app.data.MediaStorePhotoRepository
 import com.photodedupe.app.data.TrashedPhotoEntry
@@ -122,6 +124,8 @@ fun PhotoDedupeApp(
     onClosePreview: () -> Unit,
     onOpenTrashBin: () -> Unit,
     onCloseTrashBin: () -> Unit,
+    onRunTrashSafetyAudit: () -> Unit,
+    onCancelTrashSafetyAudit: () -> Unit,
     onRestoreTrashEntries: (List<TrashedPhotoEntry>) -> Unit,
     onDeleteTrashEntries: (List<TrashedPhotoEntry>) -> Unit,
     onToggleClusterExpanded: (String) -> Unit,
@@ -130,8 +134,11 @@ fun PhotoDedupeApp(
     onClearClusterSelection: (String) -> Unit,
     onChangeSortOrder: (GroupSortOrder) -> Unit,
     onToggleMoveToTrash: (Boolean) -> Unit,
+    onToggleUseSystemTrash: (Boolean) -> Unit,
     onRequestDelete: () -> Unit,
-    onConfirmDelete: () -> Unit,
+    onConfirmDelete: (Boolean) -> Unit,
+    onRetryPendingDelete: () -> Unit,
+    onCancelOngoingCleanup: () -> Unit,
     onDismissDeleteConfirm: () -> Unit,
     onClearBannerMessage: () -> Unit
 ) {
@@ -161,23 +168,51 @@ fun PhotoDedupeApp(
                     )
                 },
                 actions = {
-                    IconButton(onClick = onOpenTrashBin) {
-                        BadgedBox(
-                            badge = {
-                                if (state.trashEntries.isNotEmpty()) {
-                                    Badge(containerColor = MaterialTheme.colorScheme.error) {
-                                        Text(
-                                            text = if (state.trashEntries.size > 99) "99+" else "${state.trashEntries.size}"
-                                        )
-                                    }
-                                }
-                            }
+                    val trashBadgeText = when {
+                        state.trashEntries.isEmpty() -> null
+                        state.trashEntries.size > 9999 -> "9999+"
+                        else -> "${state.trashEntries.size}"
+                    }
+                    Box(
+                        modifier = Modifier
+                            .defaultMinSize(minWidth = 52.dp, minHeight = 48.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable(onClick = onOpenTrashBin)
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Outlined.RestoreFromTrash,
                                 contentDescription = "回收站",
-                                tint = MaterialTheme.colorScheme.onBackground
+                                tint = MaterialTheme.colorScheme.onBackground,
+                                modifier = Modifier.size(24.dp)
                             )
+                            if (trashBadgeText != null) {
+                                Surface(
+                                    modifier = Modifier.defaultMinSize(minWidth = 18.dp, minHeight = 18.dp),
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.error
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = trashBadgeText,
+                                            color = Color.White,
+                                            fontSize = 10.sp,
+                                            lineHeight = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                     if (!state.scanProgress.isScanning &&
@@ -206,14 +241,17 @@ fun PhotoDedupeApp(
             )
         },
         bottomBar = {
-            if (state.selectedDeletionCount > 0 && !state.scanProgress.isScanning) {
+            if ((state.selectedDeletionCount > 0 || state.cleanupOperation.isActive) && !state.scanProgress.isScanning) {
                 CleanupBottomBar(
                     selectedCount = state.selectedDeletionCount,
                     selectedBytes = state.selectedDeletionBytes,
                     pendingRenameCount = state.pendingSuffixRenameCount,
                     moveToTrash = state.moveToTrash,
                     isBusy = state.isTrashOperationBusy,
-                    onCleanupClick = onRequestDelete
+                    cleanupOperation = state.cleanupOperation,
+                    onCleanupClick = onRequestDelete,
+                    onRetrySystemConfirm = onRetryPendingDelete,
+                    onCancelCleanup = onCancelOngoingCleanup
                 )
             }
         }
@@ -338,9 +376,16 @@ fun PhotoDedupeApp(
         TrashBinDialog(
             entries = state.trashEntries,
             trashManager = trashManager,
+            repository = repository,
             isBusy = state.isTrashOperationBusy,
+            isAuditing = state.isTrashAuditing,
+            auditProgress = state.trashAuditProgress,
+            auditReport = state.trashAuditReport,
+            onRunSafetyAudit = onRunTrashSafetyAudit,
+            onCancelSafetyAudit = onCancelTrashSafetyAudit,
             onRestoreSingle = { entry -> onRestoreTrashEntries(listOf(entry)) },
             onDeleteSingle = { entry -> onDeleteTrashEntries(listOf(entry)) },
+            onRestoreBatch = onRestoreTrashEntries,
             onRestoreAll = { onRestoreTrashEntries(state.trashEntries) },
             onEmptyAll = { onDeleteTrashEntries(state.trashEntries) },
             onDismiss = onCloseTrashBin
@@ -354,6 +399,7 @@ fun PhotoDedupeApp(
             bytes = state.selectedDeletionBytes,
             pendingRenameCount = state.pendingSuffixRenameCount,
             moveToTrash = state.moveToTrash,
+            defaultUseSystemTrash = state.useSystemTrash,
             onConfirm = onConfirmDelete,
             onDismiss = onDismissDeleteConfirm
         )
@@ -1468,6 +1514,20 @@ private fun PhotoDuplicateTile(
                 if (photo.hasLocation && (group.hasLocationVariance || isRecommendedKeep)) {
                     add("地点" to Color(0xFF007AFF))
                 }
+                if (group.hasExifVariance && photo.exifTagCount > 0) {
+                    val label = if (!photo.cameraModel.isNullOrBlank()) {
+                        "${photo.cameraModel} · EXIF ${photo.exifTagCount}项"
+                    } else {
+                        "EXIF ${photo.exifTagCount}项"
+                    }
+                    add(label to Color(0xFF007AFF))
+                }
+                if (group.hasFormatVariance) {
+                    photo.formatShortLabel?.let { fmt ->
+                        val tint = if (photo.isHeifFormat) Color(0xFF34C759) else Color(0xFF8E8E93)
+                        add(fmt to tint)
+                    }
+                }
                 if (group.hasResolutionVariance) {
                     if (group.isHighestQualityInGroup(photo)) {
                         add("高清原图" to Color(0xFF34C759))
@@ -1560,7 +1620,10 @@ private fun CleanupBottomBar(
     pendingRenameCount: Int,
     moveToTrash: Boolean,
     isBusy: Boolean,
-    onCleanupClick: () -> Unit
+    cleanupOperation: CleanupOperationState,
+    onCleanupClick: () -> Unit,
+    onRetrySystemConfirm: () -> Unit,
+    onCancelCleanup: () -> Unit
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
@@ -1568,62 +1631,193 @@ private fun CleanupBottomBar(
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "已选 $selectedCount 张 · 释放 ${formatBytes(selectedBytes)}",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = buildString {
-                            append(if (moveToTrash) "移入应用回收站（可随时恢复）" else "直接永久删除，不可恢复")
-                            if (pendingRenameCount > 0) {
-                                append(" · 精简 $pendingRenameCount 张后缀")
+
+            when {
+                cleanupOperation.phase == CleanupPhase.BACKING_UP -> {
+                    val percent = (cleanupOperation.fraction * 100f).toInt().coerceIn(0, 100)
+                    val batchPrefix = if (cleanupOperation.totalBatches > 1) {
+                        "第 ${cleanupOperation.currentBatchIndex}/${cleanupOperation.totalBatches} 批 · "
+                    } else {
+                        ""
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 20.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${batchPrefix}正在备份到回收站 · $percent%",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = "${formatBytes(cleanupOperation.copiedBytes)} / ${formatBytes(cleanupOperation.totalBytes)} · ${cleanupOperation.completedFiles}/${cleanupOperation.totalFiles} 项",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (moveToTrash) {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        } else {
-                            MaterialTheme.colorScheme.error
+                            TextButton(onClick = onCancelCleanup) {
+                                Text("取消", color = MaterialTheme.colorScheme.error)
+                            }
                         }
-                    )
+                        LinearProgressIndicator(
+                            progress = { cleanupOperation.fraction },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(CircleShape)
+                        )
+                        if (cleanupOperation.currentFileName.isNotBlank()) {
+                            Text(
+                                text = "当前：${cleanupOperation.currentFileName}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
-                Spacer(modifier = Modifier.width(12.dp))
-                Button(
-                    onClick = onCleanupClick,
-                    enabled = selectedCount > 0 && !isBusy,
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (moveToTrash) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.error
+
+                cleanupOperation.phase == CleanupPhase.WAITING_SYSTEM_CONFIRM && cleanupOperation.needsManualResume -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 20.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "备份已完成，等待系统确认",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "${cleanupOperation.totalFiles} 项（${formatBytes(cleanupOperation.totalBytes)}）已就绪，点击右侧继续移入",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
-                    )
-                ) {
-                    Icon(
-                        imageVector = if (moveToTrash) {
-                            Icons.Outlined.RestoreFromTrash
-                        } else {
-                            Icons.Outlined.DeleteForever
-                        },
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (isBusy) "处理中…" else if (moveToTrash) "移入回收站" else "永久删除",
-                        fontWeight = FontWeight.SemiBold
-                    )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        TextButton(onClick = onCancelCleanup) {
+                            Text("取消", color = MaterialTheme.colorScheme.error)
+                        }
+                        Button(
+                            onClick = onRetrySystemConfirm,
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Text("继续确认", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+
+                cleanupOperation.phase == CleanupPhase.FINALIZING ||
+                    (cleanupOperation.phase == CleanupPhase.WAITING_SYSTEM_CONFIRM && !cleanupOperation.needsManualResume) -> {
+                    val batchPrefix = if (cleanupOperation.totalBatches > 1) {
+                        "第 ${cleanupOperation.currentBatchIndex}/${cleanupOperation.totalBatches} 批 · "
+                    } else {
+                        ""
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 20.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = if (cleanupOperation.phase == CleanupPhase.FINALIZING) {
+                                "${batchPrefix}正在完成移入并更新列表…"
+                            } else {
+                                "${batchPrefix}正在处理中，请在系统弹窗确认…"
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(CircleShape)
+                        )
+                        Text(
+                            text = "${cleanupOperation.totalFiles} 项 · ${formatBytes(cleanupOperation.totalBytes)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                else -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 20.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "已选 $selectedCount 项 · 释放 ${formatBytes(selectedBytes)}",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = buildString {
+                                    append(if (moveToTrash) "移入回收站（安全可恢复）" else "直接永久删除，不可恢复")
+                                    if (pendingRenameCount > 0) {
+                                        append(" · 精简 $pendingRenameCount 项后缀")
+                                    }
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (moveToTrash) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                } else {
+                                    MaterialTheme.colorScheme.error
+                                }
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Button(
+                            onClick = onCleanupClick,
+                            enabled = selectedCount > 0 && !isBusy,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (moveToTrash) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.error
+                                }
+                            )
+                        ) {
+                            Icon(
+                                imageVector = if (moveToTrash) {
+                                    Icons.Outlined.RestoreFromTrash
+                                } else {
+                                    Icons.Outlined.DeleteForever
+                                },
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (isBusy) "准备中…" else if (moveToTrash) "移入回收站" else "永久删除",
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1636,9 +1830,14 @@ private fun DeleteConfirmDialog(
     bytes: Long,
     pendingRenameCount: Int,
     moveToTrash: Boolean,
-    onConfirm: () -> Unit,
+    defaultUseSystemTrash: Boolean,
+    onConfirm: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
+    var selectedSystemTrash by remember(count, bytes, defaultUseSystemTrash) {
+        mutableStateOf(defaultUseSystemTrash)
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surface,
@@ -1656,27 +1855,128 @@ private fun DeleteConfirmDialog(
         },
         title = {
             Text(
-                text = if (moveToTrash) "移入应用回收站？" else "确认永久删除？",
+                text = if (moveToTrash) "选择回收站方式" else "确认永久删除？",
                 fontWeight = FontWeight.Bold
             )
         },
         text = {
-            val renameNote = if (pendingRenameCount > 0) {
-                "\n\n清理完成后，还将为你自动去除 $pendingRenameCount 张保留照片的冗余后缀。"
+            val batchCount = (count + PhotoDedupeViewModel.MAX_MEDIASTORE_BATCH_SIZE - 1) /
+                PhotoDedupeViewModel.MAX_MEDIASTORE_BATCH_SIZE
+            val batchNote = if (batchCount > 1) {
+                "所选数量超过系统单次处理上限，将自动分 $batchCount 批安全移入（每批最多 ${PhotoDedupeViewModel.MAX_MEDIASTORE_BATCH_SIZE} 项），每批确认一次即可。"
             } else {
                 ""
             }
-            Text(
-                if (moveToTrash) {
-                    "将先无损备份 $count 张照片（${formatBytes(bytes)}）至本应用回收站，再移除原相册副本。可随时在右上角恢复或彻底清空。$renameNote"
-                } else {
-                    "即将永久删除 $count 张重复照片（${formatBytes(bytes)}），删除后无法恢复。$renameNote"
+            val renameNote = if (pendingRenameCount > 0) {
+                "清理完成后，还将自动去除 $pendingRenameCount 项保留文件的冗余后缀。"
+            } else {
+                ""
+            }
+            if (moveToTrash) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "即将移入 $count 项（共 ${formatBytes(bytes)}）重复文件。",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    if (batchNote.isNotEmpty()) {
+                        Text(
+                            text = batchNote,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { selectedSystemTrash = true },
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (selectedSystemTrash) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.background
+                        }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = selectedSystemTrash,
+                                onClick = { selectedSystemTrash = true }
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Column {
+                                Text(
+                                    text = "系统相册回收站（秒级完成 · 大文件推荐）",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "直接移入系统相册「最近删除」（30天可恢复），免拷贝、不占额外空间",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { selectedSystemTrash = false },
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (!selectedSystemTrash) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.background
+                        }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = !selectedSystemTrash,
+                                onClick = { selectedSystemTrash = false }
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Column {
+                                Text(
+                                    text = "应用内置回收站（独立备份）",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "先无损拷贝至本应用回收站再删原文件，支持随时在右上角恢复",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    if (renameNote.isNotEmpty()) {
+                        Text(
+                            text = renameNote,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                 }
-            )
+            } else {
+                Text(
+                    "即将永久删除 $count 项重复文件（${formatBytes(bytes)}），删除后无法恢复。$renameNote"
+                )
+            }
         },
         confirmButton = {
             Button(
-                onClick = onConfirm,
+                onClick = { onConfirm(selectedSystemTrash) },
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (moveToTrash) {

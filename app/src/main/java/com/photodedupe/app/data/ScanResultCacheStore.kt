@@ -146,6 +146,7 @@ class ScanResultCacheStore(private val storageDir: File) {
 
     private fun serializeSnapshot(snapshot: CachedScanSnapshot): JSONObject {
         return JSONObject().apply {
+            put("configSchemaVersion", CURRENT_CONFIG_SCHEMA_VERSION)
             put("savedAtMillis", snapshot.savedAtMillis)
             put("totalLibraryCount", snapshot.totalLibraryCount)
             put("includeCompressedDuplicates", snapshot.includeCompressedDuplicates)
@@ -233,6 +234,14 @@ class ScanResultCacheStore(private val storageDir: File) {
             GroupSortOrder.valueOf(obj.optString("sortOrder", GroupSortOrder.RECLAIMABLE_DESC.name))
         }.getOrDefault(GroupSortOrder.RECLAIMABLE_DESC)
 
+        val schemaVersion = obj.optInt("configSchemaVersion", 1)
+        val parsedGlobalConfig = if (schemaVersion < CURRENT_CONFIG_SCHEMA_VERSION) {
+            // 升级配置版本时保留扫描结果，但将默认全局规则迁移为最新默认顺序与开关
+            RetentionPipelineConfig()
+        } else {
+            obj.optJSONObject("globalConfig")?.let { parseConfig(it) } ?: RetentionPipelineConfig()
+        }
+
         return CachedScanSnapshot(
             savedAtMillis = obj.optLong("savedAtMillis", 0L),
             totalLibraryCount = obj.optInt("totalLibraryCount", 0),
@@ -242,8 +251,7 @@ class ScanResultCacheStore(private val storageDir: File) {
             moveToTrash = obj.optBoolean("moveToTrash", true),
             groups = groups,
             clusterConfigs = clusterConfigs,
-            globalConfig = obj.optJSONObject("globalConfig")?.let { parseConfig(it) }
-                ?: RetentionPipelineConfig(),
+            globalConfig = parsedGlobalConfig,
             selectedForDeletionIds = selectedIds
         )
     }
@@ -268,6 +276,7 @@ class ScanResultCacheStore(private val storageDir: File) {
         put("hasCameraExif", item.hasCameraExif)
         if (item.cameraModel != null) put("cameraModel", item.cameraModel)
         if (item.exifDateTimeMillis != null) put("exifDateTimeMillis", item.exifDateTimeMillis)
+        put("exifTagCount", item.exifTagCount)
     }
 
     private fun parsePhotoItem(obj: JSONObject): PhotoItem {
@@ -293,7 +302,8 @@ class ScanResultCacheStore(private val storageDir: File) {
             longitude = if (obj.has("longitude")) obj.optDouble("longitude") else null,
             hasCameraExif = obj.optBoolean("hasCameraExif", false),
             cameraModel = obj.optString("cameraModel").takeIf { it.isNotBlank() },
-            exifDateTimeMillis = if (obj.has("exifDateTimeMillis")) obj.optLong("exifDateTimeMillis") else null
+            exifDateTimeMillis = if (obj.has("exifDateTimeMillis")) obj.optLong("exifDateTimeMillis") else null,
+            exifTagCount = obj.optInt("exifTagCount", 0)
         )
     }
 
@@ -338,16 +348,20 @@ class ScanResultCacheStore(private val storageDir: File) {
         val albumsArr = obj.optJSONArray("preferredAlbums") ?: JSONArray()
         val preferredAlbums = List(albumsArr.length()) { idx -> albumsArr.optString(idx) }.filter { it.isNotBlank() }
         val timeMode = runCatching {
-            TimePreferenceMode.valueOf(obj.optString("timeMode", TimePreferenceMode.EXIF_ORIGINAL_FIRST.name))
-        }.getOrDefault(TimePreferenceMode.EXIF_ORIGINAL_FIRST)
+            TimePreferenceMode.valueOf(obj.optString("timeMode", TimePreferenceMode.FILENAME_MATCH_FIRST.name))
+        }.getOrDefault(TimePreferenceMode.FILENAME_MATCH_FIRST)
 
         return RetentionPipelineConfig(
             rules = parsedRules,
             preferredAlbums = preferredAlbums,
             preferCuratedAlbumByDefault = obj.optBoolean("preferCuratedAlbumByDefault", true),
-            stripSuffixOnKeptPhoto = obj.optBoolean("stripSuffixOnKeptPhoto", false),
+            stripSuffixOnKeptPhoto = obj.optBoolean("stripSuffixOnKeptPhoto", true),
             timeMode = timeMode,
             protectHighResolutionOriginal = obj.optBoolean("protectHighResolutionOriginal", true)
         )
+    }
+
+    companion object {
+        private const val CURRENT_CONFIG_SCHEMA_VERSION = 2
     }
 }

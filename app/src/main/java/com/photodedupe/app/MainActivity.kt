@@ -59,26 +59,63 @@ class MainActivity : ComponentActivity() {
                 val deleteRequestLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.StartIntentSenderForResult()
                 ) { result ->
-                    viewModel.onSystemDeleteResult(
-                        granted = result.resultCode == Activity.RESULT_OK,
-                        onRenameWriteRequestReady = { writeSender ->
-                            renameWriteLauncher.launch(
-                                IntentSenderRequest.Builder(writeSender).build()
-                            )
-                        }
-                    )
+                    viewModel.onSystemDeleteResult(granted = result.resultCode == Activity.RESULT_OK)
                 }
+
+                var isActivityResumed by remember { mutableStateOf(false) }
 
                 DisposableEffect(lifecycleOwner) {
                     viewModel.updatePermissionState(checkMediaPermissionState())
+                    isActivityResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
                     val observer = LifecycleEventObserver { _, event ->
-                        if (event == Lifecycle.Event.ON_RESUME) {
-                            viewModel.updatePermissionState(checkMediaPermissionState())
+                        when (event) {
+                            Lifecycle.Event.ON_RESUME -> {
+                                isActivityResumed = true
+                                viewModel.updatePermissionState(checkMediaPermissionState())
+                            }
+                            Lifecycle.Event.ON_PAUSE -> {
+                                isActivityResumed = false
+                            }
+                            else -> Unit
                         }
                     }
                     lifecycleOwner.lifecycle.addObserver(observer)
                     onDispose {
                         lifecycleOwner.lifecycle.removeObserver(observer)
+                    }
+                }
+
+                // 仅在 Activity 处于前台（RESUMED）时才拉起系统删除/移入回收站确认弹窗；
+                // 若备份期间接电话切到后台，回到前台后会自动续接弹出，绝不丢弃！
+                LaunchedEffect(
+                    uiState.pendingDeleteIntentSender,
+                    uiState.autoLaunchPendingDelete,
+                    isActivityResumed
+                ) {
+                    val sender = uiState.pendingDeleteIntentSender
+                    if (sender != null && uiState.autoLaunchPendingDelete && isActivityResumed) {
+                        runCatching {
+                            deleteRequestLauncher.launch(
+                                IntentSenderRequest.Builder(sender).build()
+                            )
+                        }
+                        viewModel.markPendingDeleteAutoLaunched()
+                    }
+                }
+
+                LaunchedEffect(
+                    uiState.pendingRenameIntentSender,
+                    uiState.autoLaunchPendingRename,
+                    isActivityResumed
+                ) {
+                    val sender = uiState.pendingRenameIntentSender
+                    if (sender != null && uiState.autoLaunchPendingRename && isActivityResumed) {
+                        runCatching {
+                            renameWriteLauncher.launch(
+                                IntentSenderRequest.Builder(sender).build()
+                            )
+                        }
+                        viewModel.markPendingRenameAutoLaunched()
                     }
                 }
 
@@ -156,6 +193,8 @@ class MainActivity : ComponentActivity() {
                     onClosePreview = viewModel::closePreview,
                     onOpenTrashBin = viewModel::openTrashBin,
                     onCloseTrashBin = viewModel::closeTrashBin,
+                    onRunTrashSafetyAudit = viewModel::runTrashSafetyAudit,
+                    onCancelTrashSafetyAudit = viewModel::cancelTrashSafetyAudit,
                     onRestoreTrashEntries = viewModel::restoreTrashEntries,
                     onDeleteTrashEntries = viewModel::permanentlyDeleteTrashEntries,
                     onToggleClusterExpanded = viewModel::toggleClusterExpanded,
@@ -164,14 +203,13 @@ class MainActivity : ComponentActivity() {
                     onClearClusterSelection = viewModel::clearClusterSelection,
                     onChangeSortOrder = viewModel::changeSortOrder,
                     onToggleMoveToTrash = viewModel::setMoveToTrash,
+                    onToggleUseSystemTrash = viewModel::setUseSystemTrash,
                     onRequestDelete = viewModel::requestDeleteConfirmation,
-                    onConfirmDelete = {
-                        viewModel.prepareSystemDelete { sender ->
-                            deleteRequestLauncher.launch(
-                                IntentSenderRequest.Builder(sender).build()
-                            )
-                        }
+                    onConfirmDelete = { useSystemTrash ->
+                        viewModel.prepareSystemDelete(useSystemTrashOverride = useSystemTrash)
                     },
+                    onRetryPendingDelete = viewModel::retryLaunchPendingSystemDelete,
+                    onCancelOngoingCleanup = viewModel::cancelOngoingCleanup,
                     onDismissDeleteConfirm = viewModel::dismissDeleteConfirmation,
                     onClearBannerMessage = viewModel::clearBannerMessage
                 )

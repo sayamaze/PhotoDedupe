@@ -12,6 +12,9 @@ import com.photodedupe.app.data.ScanResultCacheStore
 import com.photodedupe.app.data.SuffixRenameTarget
 import com.photodedupe.app.data.TrashedPhotoEntry
 import com.photodedupe.app.engine.PhotoDedupeEngine
+import com.photodedupe.app.engine.TrashAuditEngine
+import com.photodedupe.app.engine.TrashAuditProgress
+import com.photodedupe.app.engine.TrashAuditReport
 import com.photodedupe.app.model.DuplicateGroup
 import com.photodedupe.app.model.DuplicateMatchKind
 import com.photodedupe.app.model.FolderClusterSection
@@ -22,6 +25,7 @@ import com.photodedupe.app.model.ScanPhase
 import com.photodedupe.app.model.ScanProgress
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,6 +37,40 @@ enum class PermissionAccessState {
     FULL_ACCESS,
     PARTIAL_ACCESS,
     DENIED
+}
+
+enum class CleanupPhase {
+    IDLE,
+    BACKING_UP,
+    WAITING_SYSTEM_CONFIRM,
+    FINALIZING
+}
+
+data class CleanupOperationState(
+    val phase: CleanupPhase = CleanupPhase.IDLE,
+    val completedFiles: Int = 0,
+    val totalFiles: Int = 0,
+    val copiedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val currentFileName: String = "",
+    val isSystemTrashMode: Boolean = false,
+    val needsManualResume: Boolean = false,
+    val currentBatchIndex: Int = 1,
+    val totalBatches: Int = 1
+) {
+    val isActive: Boolean
+        get() = phase != CleanupPhase.IDLE
+
+    val fraction: Float
+        get() = when (phase) {
+            CleanupPhase.IDLE -> 0f
+            CleanupPhase.BACKING_UP -> when {
+                totalBytes > 0L -> (copiedBytes.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+                totalFiles > 0 -> (completedFiles.toFloat() / totalFiles.toFloat()).coerceIn(0f, 1f)
+                else -> 0f
+            }
+            CleanupPhase.WAITING_SYSTEM_CONFIRM, CleanupPhase.FINALIZING -> 1f
+        }
 }
 
 data class PreviewContext(
@@ -54,12 +92,21 @@ data class PhotoDedupeUiState(
     val selectedForDeletionIds: Set<Long> = emptySet(),
     val sortOrder: GroupSortOrder = GroupSortOrder.RECLAIMABLE_DESC,
     val moveToTrash: Boolean = true,
+    val useSystemTrash: Boolean = false,
     val selectedGroupId: String? = null,
     val previewContext: PreviewContext? = null,
     val showDeleteConfirmDialog: Boolean = false,
     val showTrashBinDialog: Boolean = false,
     val trashEntries: List<TrashedPhotoEntry> = emptyList(),
     val isTrashOperationBusy: Boolean = false,
+    val isTrashAuditing: Boolean = false,
+    val trashAuditProgress: TrashAuditProgress = TrashAuditProgress(),
+    val trashAuditReport: TrashAuditReport? = null,
+    val cleanupOperation: CleanupOperationState = CleanupOperationState(),
+    val pendingDeleteIntentSender: IntentSender? = null,
+    val autoLaunchPendingDelete: Boolean = false,
+    val pendingRenameIntentSender: IntentSender? = null,
+    val autoLaunchPendingRename: Boolean = false,
     val bannerMessage: String? = null,
     val hasCompletedAtLeastOneScan: Boolean = false
 ) {
@@ -143,13 +190,30 @@ class PhotoDedupeViewModel(application: Application) : AndroidViewModel(applicat
     private var scanJob: Job? = null
     private var exifEnrichJob: Job? = null
     private var cacheSaveJob: Job? = null
+    private var cleanupJob: Job? = null
+    private var trashAuditJob: Job? = null
     private var hasValidatedRestoredCache = false
     private var pendingDeletionPhotoIds: Set<Long> = emptySet()
     private var pendingDeletionBytes: Long = 0L
+    private var pendingUsedSystemTrash: Boolean = false
     private var pendingStagedTrashEntries: List<TrashedPhotoEntry> = emptyList()
     private var pendingSuffixRenameTargets: List<SuffixRenameTarget> = emptyList()
+    private var remainingRenameBatches: ArrayDeque<List<SuffixRenameTarget>> = ArrayDeque()
+    private var totalRenamedCountInRun: Int = 0
+
+    // 大批量（> 1000 项）自动分批队列，绕开 Android MediaStore 单次 2000 URI 上限
+    private var remainingCleanupBatches: ArrayDeque<List<PhotoItem>> = ArrayDeque()
+    private var cleanupBatchNeedAppBackup: Boolean = false
+    private var cleanupBatchUseSystemTrash: Boolean = false
+    private var cleanupTotalBatches: Int = 1
+    private var cleanupCurrentBatchIndex: Int = 1
+    private var cleanupCompletedItemsTotal: Int = 0
+    private var cleanupCompletedBytesTotal: Long = 0L
 
     init {
+        viewModelScope.launch {
+            trashManager.cleanupOrphanTempFiles()
+        }
         refreshTrashEntries()
         restoreCachedScanSnapshot()
     }
@@ -289,7 +353,66 @@ class PhotoDedupeViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun closeTrashBin() {
-        _uiState.update { it.copy(showTrashBinDialog = false) }
+        trashAuditJob?.cancel()
+        trashAuditJob = null
+        _uiState.update {
+            it.copy(
+                showTrashBinDialog = false,
+                isTrashAuditing = false
+            )
+        }
+    }
+
+    /**
+     * 执行回收站清空前 3 项安全校验（EXIF 完整度 / 地点信息 / 删大留小）。
+     */
+    fun runTrashSafetyAudit() {
+        if (trashAuditJob?.isActive == true) return
+        val entries = _uiState.value.trashEntries
+        if (entries.isEmpty()) return
+
+        trashAuditJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isTrashAuditing = true,
+                    trashAuditProgress = TrashAuditProgress(checkedCount = 0, totalCount = entries.size),
+                    trashAuditReport = null
+                )
+            }
+            try {
+                val cachedFps = cacheStore.loadFingerprints()
+                val report = TrashAuditEngine.auditTrashEntries(
+                    entries = entries,
+                    trashManager = trashManager,
+                    repository = repository,
+                    cachedGalleryFingerprints = cachedFps,
+                    onProgress = { progress ->
+                        _uiState.update { it.copy(trashAuditProgress = progress) }
+                    }
+                )
+                _uiState.update {
+                    it.copy(
+                        isTrashAuditing = false,
+                        trashAuditReport = report
+                    )
+                }
+            } catch (_: CancellationException) {
+                _uiState.update { it.copy(isTrashAuditing = false) }
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isTrashAuditing = false,
+                        bannerMessage = "校验失败：${t.localizedMessage ?: "未知错误"}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelTrashSafetyAudit() {
+        trashAuditJob?.cancel()
+        trashAuditJob = null
+        _uiState.update { it.copy(isTrashAuditing = false) }
     }
 
     fun updatePermissionState(state: PermissionAccessState) {
@@ -465,6 +588,10 @@ class PhotoDedupeViewModel(application: Application) : AndroidViewModel(applicat
     fun setMoveToTrash(moveToTrash: Boolean) {
         _uiState.update { it.copy(moveToTrash = moveToTrash) }
         persistCurrentSnapshot()
+    }
+
+    fun setUseSystemTrash(useSystemTrash: Boolean) {
+        _uiState.update { it.copy(useSystemTrash = useSystemTrash) }
     }
 
     fun selectGroupForDetail(groupId: String) {
@@ -686,54 +813,211 @@ class PhotoDedupeViewModel(application: Application) : AndroidViewModel(applicat
         _uiState.update { it.copy(showDeleteConfirmDialog = false) }
     }
 
-    fun prepareSystemDelete(onIntentSenderReady: (IntentSender) -> Unit) {
+    fun prepareSystemDelete(useSystemTrashOverride: Boolean? = null) {
+        if (cleanupJob?.isActive == true) return
         val state = _uiState.value
         val items = state.selectedDeletionItems
         if (items.isEmpty()) return
 
+        val effectiveSystemTrash = state.moveToTrash && (useSystemTrashOverride ?: state.useSystemTrash)
+        val needAppBackup = state.moveToTrash && !effectiveSystemTrash
+        val totalBytes = items.sumOf { it.sizeBytes.coerceAtLeast(0L) }
         val renameTargets = state.computePendingSuffixRenameTargets()
+
+        // 备份超大文件前先校验剩余磁盘空间（按单批或总计校验）
+        if (needAppBackup) {
+            val available = trashManager.getAvailableStorageBytes()
+            val safetyMargin = 200L * 1024L * 1024L
+            if (available < totalBytes + safetyMargin) {
+                _uiState.update {
+                    it.copy(
+                        showDeleteConfirmDialog = false,
+                        bannerMessage = "剩余存储空间不足（需约 ${formatBytes(totalBytes)}，当前可用 ${formatBytes(available)}），请改用「系统相册回收站」秒级移入"
+                    )
+                }
+                return
+            }
+        }
+
+        val batches = items.chunked(MAX_MEDIASTORE_BATCH_SIZE)
+        remainingCleanupBatches = ArrayDeque(batches)
+        cleanupBatchNeedAppBackup = needAppBackup
+        cleanupBatchUseSystemTrash = effectiveSystemTrash
+        cleanupTotalBatches = batches.size
+        cleanupCurrentBatchIndex = 0
+        cleanupCompletedItemsTotal = 0
+        cleanupCompletedBytesTotal = 0L
+
+        remainingRenameBatches = ArrayDeque(renameTargets.chunked(MAX_MEDIASTORE_BATCH_SIZE))
+        totalRenamedCountInRun = 0
 
         _uiState.update {
             it.copy(
                 showDeleteConfirmDialog = false,
-                isTrashOperationBusy = true
+                useSystemTrash = useSystemTrashOverride ?: it.useSystemTrash
             )
         }
 
-        viewModelScope.launch {
+        launchNextCleanupBatch(isFirstBatch = true)
+    }
+
+    private fun launchNextCleanupBatch(isFirstBatch: Boolean) {
+        val batchItems = remainingCleanupBatches.removeFirstOrNull()
+        if (batchItems == null) {
+            finishAllCleanupBatches()
+            return
+        }
+
+        cleanupCurrentBatchIndex++
+        val batchBytes = batchItems.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+        val needAppBackup = cleanupBatchNeedAppBackup
+        val effectiveSystemTrash = cleanupBatchUseSystemTrash
+
+        _uiState.update {
+            it.copy(
+                isTrashOperationBusy = true,
+                cleanupOperation = if (needAppBackup) {
+                    CleanupOperationState(
+                        phase = CleanupPhase.BACKING_UP,
+                        completedFiles = 0,
+                        totalFiles = batchItems.size,
+                        copiedBytes = 0L,
+                        totalBytes = batchBytes,
+                        currentFileName = batchItems.first().displayName,
+                        isSystemTrashMode = false,
+                        needsManualResume = false,
+                        currentBatchIndex = cleanupCurrentBatchIndex,
+                        totalBatches = cleanupTotalBatches
+                    )
+                } else {
+                    CleanupOperationState(
+                        phase = CleanupPhase.WAITING_SYSTEM_CONFIRM,
+                        completedFiles = batchItems.size,
+                        totalFiles = batchItems.size,
+                        copiedBytes = batchBytes,
+                        totalBytes = batchBytes,
+                        isSystemTrashMode = effectiveSystemTrash,
+                        needsManualResume = false,
+                        currentBatchIndex = cleanupCurrentBatchIndex,
+                        totalBatches = cleanupTotalBatches
+                    )
+                }
+            )
+        }
+
+        cleanupJob = viewModelScope.launch {
             try {
-                val staged = if (state.moveToTrash) {
-                    trashManager.stageBackupForItems(items)
+                // 首批等待确认弹窗退场动画，后续批次留短暂缓冲避免窗口闪烁
+                delay(if (isFirstBatch) 160L else 120L)
+                // 记录每张待删照片对应的同组保留照片 ID，便于回收站安全校验精确直连
+                val currentStateSnapshot = _uiState.value
+                val keptIdByDeletedId = HashMap<Long, Long>(batchItems.size)
+                if (needAppBackup) {
+                    val selectedSet = currentStateSnapshot.selectedForDeletionIds
+                    for (group in currentStateSnapshot.groups) {
+                        val kept = group.items.firstOrNull { it.id !in selectedSet }
+                            ?: group.items.firstOrNull { it.id == group.recommendedKeepId }
+                            ?: continue
+                        for (item in group.items) {
+                            if (item.id != kept.id) {
+                                keptIdByDeletedId[item.id] = kept.id
+                            }
+                        }
+                    }
+                }
+
+                val staged = if (needAppBackup) {
+                    trashManager.stageBackupForItems(
+                        items = batchItems,
+                        keptIdByDeletedId = keptIdByDeletedId
+                    ) { progress ->
+                        _uiState.update { current ->
+                            if (current.cleanupOperation.phase == CleanupPhase.BACKING_UP) {
+                                current.copy(
+                                    cleanupOperation = current.cleanupOperation.copy(
+                                        completedFiles = progress.completedFiles,
+                                        totalFiles = progress.totalFiles,
+                                        copiedBytes = progress.copiedBytes,
+                                        totalBytes = progress.totalBytes,
+                                        currentFileName = progress.currentFileName
+                                    )
+                                )
+                            } else {
+                                current
+                            }
+                        }
+                    }
                 } else {
                     emptyList()
                 }
-                if (state.moveToTrash && staged.size != items.size) {
+
+                if (needAppBackup && staged.size != batchItems.size) {
                     trashManager.discardStagedEntries(staged)
+                    remainingCleanupBatches.clear()
+                    remainingRenameBatches.clear()
                     _uiState.update {
                         it.copy(
                             isTrashOperationBusy = false,
-                            bannerMessage = "部分照片备份到应用回收站失败，已中止删除以保护数据安全"
+                            cleanupOperation = CleanupOperationState(),
+                            bannerMessage = "部分文件备份到应用回收站失败，已中止删除以保护数据安全"
                         )
                     }
                     return@launch
                 }
 
-                pendingDeletionPhotoIds = items.map { it.id }.toSet()
-                pendingDeletionBytes = items.sumOf { it.sizeBytes }
+                pendingDeletionPhotoIds = batchItems.map { it.id }.toSet()
+                pendingDeletionBytes = batchBytes
+                pendingUsedSystemTrash = effectiveSystemTrash
                 pendingStagedTrashEntries = staged
-                pendingSuffixRenameTargets = renameTargets
 
-                val uris = items.map { Uri.parse(it.contentUri) }
-                val sender = repository.createPermanentDeleteIntentSender(uris)
-                _uiState.update { it.copy(isTrashOperationBusy = false) }
-                onIntentSenderReady(sender)
-            } catch (t: Throwable) {
-                trashManager.discardStagedEntries(pendingStagedTrashEntries)
-                pendingStagedTrashEntries = emptyList()
-                pendingSuffixRenameTargets = emptyList()
+                val uris = batchItems.map { Uri.parse(it.contentUri) }
+                val sender = if (effectiveSystemTrash) {
+                    repository.createTrashIntentSender(uris)
+                } else {
+                    repository.createPermanentDeleteIntentSender(uris)
+                }
+
                 _uiState.update {
                     it.copy(
                         isTrashOperationBusy = false,
+                        cleanupOperation = it.cleanupOperation.copy(
+                            phase = CleanupPhase.WAITING_SYSTEM_CONFIRM,
+                            completedFiles = batchItems.size,
+                            copiedBytes = batchBytes,
+                            needsManualResume = false
+                        ),
+                        pendingDeleteIntentSender = sender,
+                        autoLaunchPendingDelete = true
+                    )
+                }
+            } catch (_: CancellationException) {
+                pendingStagedTrashEntries = emptyList()
+                remainingCleanupBatches.clear()
+                remainingRenameBatches.clear()
+                _uiState.update {
+                    it.copy(
+                        isTrashOperationBusy = false,
+                        cleanupOperation = CleanupOperationState(),
+                        pendingDeleteIntentSender = null,
+                        autoLaunchPendingDelete = false,
+                        bannerMessage = if (cleanupCompletedItemsTotal > 0) {
+                            "已移入前 $cleanupCompletedItemsTotal 项，剩余批次已取消"
+                        } else {
+                            "已取消移入回收站，原文件未做改动"
+                        }
+                    )
+                }
+            } catch (t: Throwable) {
+                trashManager.discardStagedEntries(pendingStagedTrashEntries)
+                pendingStagedTrashEntries = emptyList()
+                remainingCleanupBatches.clear()
+                remainingRenameBatches.clear()
+                _uiState.update {
+                    it.copy(
+                        isTrashOperationBusy = false,
+                        cleanupOperation = CleanupOperationState(),
+                        pendingDeleteIntentSender = null,
+                        autoLaunchPendingDelete = false,
                         bannerMessage = "准备清理失败：${t.localizedMessage ?: "未知错误"}"
                     )
                 }
@@ -741,25 +1025,180 @@ class PhotoDedupeViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    fun onSystemDeleteResult(
-        granted: Boolean,
-        onRenameWriteRequestReady: (IntentSender) -> Unit = {}
-    ) {
+    private fun finishAllCleanupBatches() {
+        val totalItems = cleanupCompletedItemsTotal
+        val totalBytes = cleanupCompletedBytesTotal
+        val usedSystemTrash = cleanupBatchUseSystemTrash
+        val usedAppTrash = cleanupBatchNeedAppBackup
+        cleanupCompletedItemsTotal = 0
+        cleanupCompletedBytesTotal = 0L
+
+        val summary = when {
+            usedSystemTrash ->
+                "移入系统相册回收站成功：共 $totalItems 项（${formatBytes(totalBytes)}），30 天内可在系统相册恢复"
+            usedAppTrash ->
+                "移入应用回收站成功：共 $totalItems 项（${formatBytes(totalBytes)}），可随时在右上角恢复"
+            else ->
+                "已永久删除共 $totalItems 项，释放 ${formatBytes(totalBytes)}"
+        }
+
+        _uiState.update {
+            it.copy(
+                isTrashOperationBusy = false,
+                cleanupOperation = CleanupOperationState(),
+                bannerMessage = summary
+            )
+        }
+
+        launchNextSuffixRenameBatch()
+    }
+
+    private fun launchNextSuffixRenameBatch() {
+        val nextBatch = remainingRenameBatches.removeFirstOrNull()
+        if (nextBatch == null) {
+            if (totalRenamedCountInRun > 0) {
+                val count = totalRenamedCountInRun
+                totalRenamedCountInRun = 0
+                _uiState.update {
+                    it.copy(bannerMessage = "已同步将 $count 项保留文件精简命名（去除附件后缀）")
+                }
+            }
+            return
+        }
+        pendingSuffixRenameTargets = nextBatch
+        runCatching {
+            val uris = nextBatch.map { Uri.parse(it.photo.contentUri) }
+            val writeSender = repository.createWriteIntentSender(uris)
+            _uiState.update {
+                it.copy(
+                    pendingRenameIntentSender = writeSender,
+                    autoLaunchPendingRename = true
+                )
+            }
+        }.onFailure {
+            pendingSuffixRenameTargets = emptyList()
+            remainingRenameBatches.clear()
+        }
+    }
+
+    /**
+     * 前台 Activity 成功拉起待确认的删除弹窗后调用，避免重复自动弹出，但保留 IntentSender 供异常时手动重试。
+     */
+    fun markPendingDeleteAutoLaunched() {
+        _uiState.update { it.copy(autoLaunchPendingDelete = false) }
+    }
+
+    /**
+     * 用户切回前台后可手动一键再次触发系统确认弹窗（无需重新拷贝 14GB 备份）。
+     */
+    fun retryLaunchPendingSystemDelete() {
+        if (_uiState.value.pendingDeleteIntentSender != null) {
+            _uiState.update {
+                it.copy(
+                    cleanupOperation = it.cleanupOperation.copy(needsManualResume = false),
+                    autoLaunchPendingDelete = true
+                )
+            }
+        }
+    }
+
+    /**
+     * 取消正在进行的备份或等待确认流程，并立即清理临时备份文件。
+     */
+    fun cancelOngoingCleanup() {
+        cleanupJob?.cancel()
+        cleanupJob = null
+        val stagedToDiscard = pendingStagedTrashEntries
+        pendingDeletionPhotoIds = emptySet()
+        pendingDeletionBytes = 0L
+        pendingUsedSystemTrash = false
+        pendingStagedTrashEntries = emptyList()
+        pendingSuffixRenameTargets = emptyList()
+        remainingCleanupBatches.clear()
+        remainingRenameBatches.clear()
+
+        if (stagedToDiscard.isNotEmpty()) {
+            viewModelScope.launch {
+                trashManager.discardStagedEntries(stagedToDiscard)
+            }
+        }
+        val doneBeforeCancel = cleanupCompletedItemsTotal
+        cleanupCompletedItemsTotal = 0
+        cleanupCompletedBytesTotal = 0L
+        _uiState.update {
+            it.copy(
+                isTrashOperationBusy = false,
+                cleanupOperation = CleanupOperationState(),
+                pendingDeleteIntentSender = null,
+                autoLaunchPendingDelete = false,
+                bannerMessage = if (doneBeforeCancel > 0) {
+                    "已完成前 $doneBeforeCancel 项，后续批次已取消并清理临时备份"
+                } else {
+                    "已取消清理，临时备份已自动清理，原文件未受影响"
+                }
+            )
+        }
+    }
+
+    fun onSystemDeleteResult(granted: Boolean) {
+        if (!granted) {
+            if (pendingStagedTrashEntries.isNotEmpty() && _uiState.value.pendingDeleteIntentSender != null) {
+                _uiState.update {
+                    it.copy(
+                        isTrashOperationBusy = false,
+                        autoLaunchPendingDelete = false,
+                        cleanupOperation = it.cleanupOperation.copy(
+                            phase = CleanupPhase.WAITING_SYSTEM_CONFIRM,
+                            needsManualResume = true
+                        ),
+                        bannerMessage = "系统确认未完成，原文件尚未移出；可在底部点击“继续确认”或“取消”"
+                    )
+                }
+                return
+            }
+            pendingDeletionPhotoIds = emptySet()
+            pendingDeletionBytes = 0L
+            pendingUsedSystemTrash = false
+            pendingSuffixRenameTargets = emptyList()
+            remainingCleanupBatches.clear()
+            remainingRenameBatches.clear()
+            val doneBeforeCancel = cleanupCompletedItemsTotal
+            cleanupCompletedItemsTotal = 0
+            cleanupCompletedBytesTotal = 0L
+            _uiState.update {
+                it.copy(
+                    isTrashOperationBusy = false,
+                    cleanupOperation = CleanupOperationState(),
+                    pendingDeleteIntentSender = null,
+                    autoLaunchPendingDelete = false,
+                    bannerMessage = if (doneBeforeCancel > 0) {
+                        "已完成前 $doneBeforeCancel 项，剩余批次已取消"
+                    } else {
+                        "已取消清理操作，未删除任何文件"
+                    }
+                )
+            }
+            return
+        }
+
         val deletedIds = pendingDeletionPhotoIds
         val freedBytes = pendingDeletionBytes
         val stagedEntries = pendingStagedTrashEntries
-        val renameTargets = pendingSuffixRenameTargets
         pendingDeletionPhotoIds = emptySet()
         pendingDeletionBytes = 0L
         pendingStagedTrashEntries = emptyList()
 
-        if (!granted) {
-            pendingSuffixRenameTargets = emptyList()
-            viewModelScope.launch {
-                trashManager.discardStagedEntries(stagedEntries)
-            }
-            _uiState.update { it.copy(bannerMessage = "已取消清理操作，未删除任何照片") }
-            return
+        // 用户点击系统“允许”后立即在底部栏展示内联 Loading（无额外弹窗），直到提交索引与列表刷新全部完成
+        _uiState.update {
+            it.copy(
+                isTrashOperationBusy = true,
+                pendingDeleteIntentSender = null,
+                autoLaunchPendingDelete = false,
+                cleanupOperation = it.cleanupOperation.copy(
+                    phase = CleanupPhase.FINALIZING,
+                    needsManualResume = false
+                )
+            )
         }
 
         viewModelScope.launch {
@@ -769,74 +1208,79 @@ class PhotoDedupeViewModel(application: Application) : AndroidViewModel(applicat
                 _uiState.value.trashEntries
             }
 
-            _uiState.update { state ->
-                val updatedGroups = state.groups
-                    .mapNotNull { group ->
-                        val remaining = group.items.filterNot { it.id in deletedIds }
-                        if (remaining.size <= 1) {
-                            null
-                        } else {
-                            val activeCfg = state.clusterConfigs[group.folderClusterKey] ?: state.globalConfig
-                            val decision = PhotoDedupeEngine.evaluateKeepDecision(
-                                items = remaining,
-                                config = activeCfg,
-                                isCompressedGroup = group.matchKind == DuplicateMatchKind.COMPRESSED_SAME_FRAME
-                            )
-                            group.copy(
-                                items = decision.orderedItems,
-                                recommendedKeepId = decision.keepId,
-                                keepReasonBadges = decision.reasonBadges
-                            )
-                        }
+            val currentSnapshot = _uiState.value
+            val updatedGroups = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                currentSnapshot.groups.mapNotNull { group ->
+                    val remaining = group.items.filterNot { it.id in deletedIds }
+                    if (remaining.size <= 1) {
+                        null
+                    } else {
+                        val activeCfg = currentSnapshot.clusterConfigs[group.folderClusterKey] ?: currentSnapshot.globalConfig
+                        val decision = PhotoDedupeEngine.evaluateKeepDecision(
+                            items = remaining,
+                            config = activeCfg,
+                            isCompressedGroup = group.matchKind == DuplicateMatchKind.COMPRESSED_SAME_FRAME
+                        )
+                        group.copy(
+                            items = decision.orderedItems,
+                            recommendedKeepId = decision.keepId,
+                            keepReasonBadges = decision.reasonBadges
+                        )
                     }
+                }
+            }
 
+            cleanupCompletedItemsTotal += deletedIds.size
+            cleanupCompletedBytesTotal += freedBytes
+
+            _uiState.update { state ->
                 val updatedSelected = state.selectedForDeletionIds - deletedIds
                 val activeId = if (updatedGroups.any { it.groupId == state.selectedGroupId }) {
                     state.selectedGroupId
                 } else {
                     updatedGroups.firstOrNull()?.groupId
                 }
-                val summary = if (stagedEntries.isNotEmpty()) {
-                    "已移入回收站 ${deletedIds.size} 张（${formatBytes(freedBytes)}），可随时恢复"
-                } else {
-                    "已永久删除 ${deletedIds.size} 张，释放 ${formatBytes(freedBytes)}"
-                }
                 state.copy(
                     groups = updatedGroups,
                     selectedForDeletionIds = updatedSelected,
                     selectedGroupId = activeId,
                     previewContext = null,
-                    trashEntries = updatedTrash,
-                    bannerMessage = summary
+                    trashEntries = updatedTrash
                 )
             }
             persistCurrentSnapshot()
 
-            // 若开启了“自动去除保留照片后缀”，在清理成功后申请系统写权限完成精简重命名
-            if (renameTargets.isNotEmpty()) {
-                runCatching {
-                    val uris = renameTargets.map { Uri.parse(it.photo.contentUri) }
-                    val writeSender = repository.createWriteIntentSender(uris)
-                    onRenameWriteRequestReady(writeSender)
-                }.onFailure {
-                    pendingSuffixRenameTargets = emptyList()
-                }
+            // 若还有后续批次，自动无缝继续下一批；否则收尾提示并执行可选去后缀重命名
+            if (remainingCleanupBatches.isNotEmpty()) {
+                launchNextCleanupBatch(isFirstBatch = false)
+            } else {
+                finishAllCleanupBatches()
             }
         }
+    }
+
+    fun markPendingRenameAutoLaunched() {
+        _uiState.update { it.copy(autoLaunchPendingRename = false) }
     }
 
     fun onSuffixRenameWriteResult(granted: Boolean) {
         val targets = pendingSuffixRenameTargets
         pendingSuffixRenameTargets = emptyList()
-        if (!granted || targets.isEmpty()) return
+        _uiState.update {
+            it.copy(
+                pendingRenameIntentSender = null,
+                autoLaunchPendingRename = false
+            )
+        }
+        if (!granted || targets.isEmpty()) {
+            remainingRenameBatches.clear()
+            return
+        }
 
         viewModelScope.launch {
             val renamedCount = repository.renamePhotosStripSuffix(targets)
-            if (renamedCount > 0) {
-                _uiState.update {
-                    it.copy(bannerMessage = "已同步将 $renamedCount 张保留照片精简命名（去除附件后缀）")
-                }
-            }
+            totalRenamedCountInRun += renamedCount
+            launchNextSuffixRenameBatch()
         }
     }
 
@@ -846,12 +1290,17 @@ class PhotoDedupeViewModel(application: Application) : AndroidViewModel(applicat
             _uiState.update { it.copy(isTrashOperationBusy = true) }
             val restored = trashManager.restoreEntries(entries)
             val remaining = trashManager.loadTrashedEntries()
-            _uiState.update {
-                it.copy(
+            val restoredIds = entries.mapTo(HashSet()) { it.trashId }
+            _uiState.update { state ->
+                val updatedReport = state.trashAuditReport?.let { report ->
+                    report.copy(findings = report.findings.filterNot { it.entry.trashId in restoredIds })
+                }
+                state.copy(
                     trashEntries = remaining,
+                    trashAuditReport = updatedReport,
                     isTrashOperationBusy = false,
                     bannerMessage = if (restored > 0) {
-                        "已无损恢复 $restored 张照片回原相册"
+                        "已无损恢复 $restored 项回原相册"
                     } else {
                         "恢复失败，请检查存储权限或剩余空间"
                     }
@@ -866,11 +1315,20 @@ class PhotoDedupeViewModel(application: Application) : AndroidViewModel(applicat
             _uiState.update { it.copy(isTrashOperationBusy = true) }
             val freed = trashManager.permanentlyDeleteEntries(entries)
             val remaining = trashManager.loadTrashedEntries()
-            _uiState.update {
-                it.copy(
+            val deletedIds = entries.mapTo(HashSet()) { it.trashId }
+            _uiState.update { state ->
+                val updatedReport = if (remaining.isEmpty()) {
+                    null
+                } else {
+                    state.trashAuditReport?.let { report ->
+                        report.copy(findings = report.findings.filterNot { it.entry.trashId in deletedIds })
+                    }
+                }
+                state.copy(
                     trashEntries = remaining,
+                    trashAuditReport = updatedReport,
                     isTrashOperationBusy = false,
-                    bannerMessage = "已彻底清理 ${entries.size} 张回收站照片，释放 ${formatBytes(freed)}"
+                    bannerMessage = "已彻底清理 ${entries.size} 项回收站文件，释放 ${formatBytes(freed)}"
                 )
             }
         }
@@ -897,6 +1355,11 @@ class PhotoDedupeViewModel(application: Application) : AndroidViewModel(applicat
             )
             GroupSortOrder.FILE_SIZE_DESC -> groups.sortedByDescending { it.fileSizeBytes }
         }
+    }
+
+    companion object {
+        // Android MediaStore 单次请求上限约 2000 URI，按 1000 项安全分批避免系统报错
+        const val MAX_MEDIASTORE_BATCH_SIZE = 1000
     }
 }
 

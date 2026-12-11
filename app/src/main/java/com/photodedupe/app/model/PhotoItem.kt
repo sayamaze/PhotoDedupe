@@ -36,10 +36,36 @@ data class PhotoItem(
     val longitude: Double? = null,
     val hasCameraExif: Boolean = false,
     val cameraModel: String? = null,
-    val exifDateTimeMillis: Long? = null
+    val exifDateTimeMillis: Long? = null,
+    val exifTagCount: Int = 0
 ) {
     val isVideo: Boolean
         get() = mediaType == MediaType.VIDEO
+
+    val fileExtensionLower: String
+        get() = displayName.substringAfterLast('.', "").lowercase()
+
+    val isHeifFormat: Boolean
+        get() = !isVideo && (
+            fileExtensionLower in HEIF_EXTENSIONS ||
+                mimeType.contains("heic", ignoreCase = true) ||
+                mimeType.contains("heif", ignoreCase = true) ||
+                mimeType.contains("hevc", ignoreCase = true)
+            )
+
+    val isJpegFormat: Boolean
+        get() = !isVideo && (
+            fileExtensionLower in JPEG_EXTENSIONS ||
+                mimeType.contains("jpeg", ignoreCase = true) ||
+                mimeType.contains("jpg", ignoreCase = true)
+            )
+
+    val formatShortLabel: String?
+        get() = when {
+            isHeifFormat -> "HEIF"
+            isJpegFormat -> "JPEG"
+            else -> null
+        }
 
     val durationText: String
         get() {
@@ -102,6 +128,11 @@ data class PhotoItem(
 
     val strippedDisplayName: String
         get() = PhotoNameAndTimeAnalyzer.stripCopySuffix(displayName)
+
+    companion object {
+        private val HEIF_EXTENSIONS = setOf("heic", "heif", "hif", "hevc")
+        private val JPEG_EXTENSIONS = setOf("jpg", "jpeg")
+    }
 }
 
 /**
@@ -203,6 +234,17 @@ data class DuplicateGroup(
     val hasLocationVariance: Boolean
         get() = items.any { it.hasLocation } && items.any { !it.hasLocation }
 
+    val hasExifVariance: Boolean
+        get() {
+            if (items.size <= 1) return false
+            val maxExif = items.maxOf { it.exifTagCount }
+            val minExif = items.minOf { it.exifTagCount }
+            return maxExif > 0 && maxExif > minExif
+        }
+
+    val hasFormatVariance: Boolean
+        get() = items.any { it.isHeifFormat } && items.any { it.isJpegFormat }
+
     val hasResolutionVariance: Boolean
         get() {
             val maxPx = items.maxOfOrNull { it.pixelCount } ?: 0L
@@ -245,20 +287,25 @@ enum class RetentionDimensionType(
         shortTitle = "地点",
         description = "优先保留包含 GPS 拍摄地点的照片"
     ),
+    EXIF_RICHNESS(
+        title = "EXIF 拍摄信息",
+        shortTitle = "EXIF信息",
+        description = "优先保留相机机型与 EXIF 参数最完整、存储体积更大的原图"
+    ),
     ALBUM(
         title = "相册位置",
         shortTitle = "相册",
         description = "按本组指定的优先相册位置保留"
     ),
-    NAMING(
-        title = "照片命名",
-        shortTitle = "命名",
-        description = "优先保留手动改名与精简原名，淘汰附件后缀"
-    ),
     TIMESTAMP(
         title = "时间信息",
         shortTitle = "时间",
         description = "原始拍摄时间优先，可切换口径应对系统改错时间"
+    ),
+    NAMING(
+        title = "照片命名",
+        shortTitle = "命名",
+        description = "优先保留手动改名与精简原名，淘汰附件后缀"
     )
 }
 
@@ -304,8 +351,8 @@ data class RetentionPipelineConfig(
     val rules: List<RetentionDimensionRule> = defaultRules(),
     val preferredAlbums: List<String> = emptyList(),
     val preferCuratedAlbumByDefault: Boolean = true,
-    val stripSuffixOnKeptPhoto: Boolean = false,
-    val timeMode: TimePreferenceMode = TimePreferenceMode.EXIF_ORIGINAL_FIRST,
+    val stripSuffixOnKeptPhoto: Boolean = true,
+    val timeMode: TimePreferenceMode = TimePreferenceMode.FILENAME_MATCH_FIRST,
     val protectHighResolutionOriginal: Boolean = true
 ) {
     fun moveRuleUp(type: RetentionDimensionType): RetentionPipelineConfig {
@@ -345,6 +392,7 @@ data class RetentionPipelineConfig(
         val enabledParts = rules.filter { it.enabled }.map { rule ->
             when (rule.type) {
                 RetentionDimensionType.LOCATION -> "地点"
+                RetentionDimensionType.EXIF_RICHNESS -> "EXIF信息"
                 RetentionDimensionType.ALBUM -> {
                     if (preferredAlbums.isNotEmpty()) {
                         val firstLabel = preferredAlbums.first().let { folderDisplayMap[it] ?: it.substringAfterLast('/') }
@@ -365,9 +413,10 @@ data class RetentionPipelineConfig(
     companion object {
         fun defaultRules(): List<RetentionDimensionRule> = listOf(
             RetentionDimensionRule(RetentionDimensionType.LOCATION, enabled = true),
+            RetentionDimensionRule(RetentionDimensionType.EXIF_RICHNESS, enabled = true),
             RetentionDimensionRule(RetentionDimensionType.ALBUM, enabled = true),
-            RetentionDimensionRule(RetentionDimensionType.NAMING, enabled = true),
-            RetentionDimensionRule(RetentionDimensionType.TIMESTAMP, enabled = true)
+            RetentionDimensionRule(RetentionDimensionType.TIMESTAMP, enabled = true),
+            RetentionDimensionRule(RetentionDimensionType.NAMING, enabled = true)
         )
     }
 }

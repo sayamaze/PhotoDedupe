@@ -276,6 +276,13 @@ class MediaStorePhotoRepository(private val context: Context) {
         }
     }
 
+    /**
+     * 为单张照片或视频补充真实 EXIF / 容器元数据（用于回收站校验比对相册保留副本）。
+     */
+    suspend fun enrichSingleItemMetadata(item: PhotoItem): PhotoItem = withContext(Dispatchers.IO) {
+        if (item.isVideo) readVideoMetadata(item) else readImageExifMetadata(item)
+    }
+
     private fun readImageExifMetadata(item: PhotoItem): PhotoItem {
         val baseUri = Uri.parse(item.contentUri)
         val originalUri = runCatching { MediaStore.setRequireOriginal(baseUri) }.getOrDefault(baseUri)
@@ -306,13 +313,42 @@ class MediaStorePhotoRepository(private val context: Context) {
                 .ifBlank { null }
             val hasCamera = cameraLabel != null || !dateOriginal.isNullOrEmpty()
 
+            // 统计 13 项有价值的 EXIF 拍摄信息数量，优先识别相机原图（如 Canon/Sony/vivo）
+            val lensModel = exif.getAttribute("LensModel")?.trim().orEmpty()
+            val aperture = exif.getAttribute(ExifInterface.TAG_F_NUMBER)?.trim()
+                ?: exif.getAttribute(ExifInterface.TAG_APERTURE_VALUE)?.trim()
+            val exposureTime = exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)?.trim()
+            val iso = exif.getAttribute("PhotographicSensitivity")?.trim()
+                ?: @Suppress("DEPRECATION") exif.getAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS)?.trim()
+            val focalLength = exif.getAttribute(ExifInterface.TAG_FOCAL_LENGTH)?.trim()
+            val exposureBias = exif.getAttribute(ExifInterface.TAG_EXPOSURE_BIAS_VALUE)?.trim()
+            val flash = exif.getAttribute(ExifInterface.TAG_FLASH)?.trim()
+            val whiteBalance = exif.getAttribute(ExifInterface.TAG_WHITE_BALANCE)?.trim()
+            val colorSpace = exif.getAttribute(ExifInterface.TAG_COLOR_SPACE)?.trim()
+
+            var exifCount = 0
+            if (make.isNotEmpty()) exifCount++
+            if (model.isNotEmpty()) exifCount++
+            if (lensModel.isNotEmpty()) exifCount++
+            if (!dateOriginal.isNullOrEmpty()) exifCount++
+            if (!aperture.isNullOrEmpty()) exifCount++
+            if (!exposureTime.isNullOrEmpty()) exifCount++
+            if (!iso.isNullOrEmpty()) exifCount++
+            if (!focalLength.isNullOrEmpty()) exifCount++
+            if (!exposureBias.isNullOrEmpty()) exifCount++
+            if (!flash.isNullOrEmpty()) exifCount++
+            if (!whiteBalance.isNullOrEmpty()) exifCount++
+            if (!colorSpace.isNullOrEmpty()) exifCount++
+            if (hasGps) exifCount++
+
             item.copy(
                 hasLocation = hasGps,
                 latitude = if (hasGps) latLong[0].toDouble() else null,
                 longitude = if (hasGps) latLong[1].toDouble() else null,
                 hasCameraExif = hasCamera,
                 cameraModel = cameraLabel,
-                exifDateTimeMillis = parsedExifMillis
+                exifDateTimeMillis = parsedExifMillis,
+                exifTagCount = exifCount
             )
         }.getOrDefault(item)
     }
@@ -345,13 +381,24 @@ class MediaStorePhotoRepository(private val context: Context) {
 
             val durRaw = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
             val finalDuration = if (item.durationMillis > 0L) item.durationMillis else (durRaw ?: 0L)
+            val bitrate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)
+            val frameRate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
+            val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+
+            var metaCount = 0
+            if (hasGps) metaCount += 2
+            if (parsedDate != null) metaCount += 2
+            if (!bitrate.isNullOrBlank()) metaCount++
+            if (!frameRate.isNullOrBlank()) metaCount++
+            if (!rotation.isNullOrBlank()) metaCount++
 
             item.copy(
                 durationMillis = finalDuration,
                 hasLocation = hasGps,
                 latitude = if (hasGps) parsedLoc?.first else null,
                 longitude = if (hasGps) parsedLoc?.second else null,
-                exifDateTimeMillis = parsedDate
+                exifDateTimeMillis = parsedDate,
+                exifTagCount = metaCount
             )
         } catch (_: Throwable) {
             item

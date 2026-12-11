@@ -587,6 +587,13 @@ class PhotoDedupeEngine(
                         }
                     }
 
+                    RetentionDimensionType.EXIF_RICHNESS -> {
+                        narrowByExifRichness(candidates)?.let { (subset, badge) ->
+                            reasons.add(badge)
+                            subset
+                        } ?: candidates
+                    }
+
                     RetentionDimensionType.ALBUM -> {
                         narrowByAlbum(candidates, config)?.let { (subset, badge) ->
                             reasons.add(badge)
@@ -611,9 +618,17 @@ class PhotoDedupeEngine(
                 candidates = narrowed
             }
 
-            // 全部维度打平时的确定性兜底：分辨率 > 体积 > 最早入库 ID
+            // 全部维度打平时的确定性兜底：分辨率 > 同分辨率仅格式差异时 HEIF 优于 JPEG > 体积 > 最早入库 ID
+            if (candidates.size > 1) {
+                narrowByHeifOverJpegSameResolution(candidates)?.let { heifOnly ->
+                    candidates = heifOnly
+                    reasons.add("HEIF格式优先")
+                }
+            }
+
             val winner = candidates.minWith(
                 compareByDescending<PhotoItem> { it.pixelCount }
+                    .thenByDescending { it.isHeifFormat }
                     .thenByDescending { it.sizeBytes }
                     .thenBy { it.id }
             )
@@ -634,6 +649,60 @@ class PhotoDedupeEngine(
                 reasonBadges = reasons.distinct().take(3),
                 orderedItems = ordered
             )
+        }
+
+        private fun narrowByExifRichness(candidates: List<PhotoItem>): Pair<List<PhotoItem>, String>? {
+            val maxExifCount = candidates.maxOf { it.exifTagCount }
+            if (maxExifCount > 0) {
+                val richest = candidates.filter { it.exifTagCount == maxExifCount }
+                if (richest.size < candidates.size) {
+                    val sampleModel = richest.firstNotNullOfOrNull { it.cameraModel }
+                    val badge = if (!sampleModel.isNullOrBlank()) {
+                        "EXIF完整·$sampleModel"
+                    } else {
+                        "EXIF最全(${maxExifCount}项)"
+                    }
+                    return richest to badge
+                }
+            } else {
+                val withCamera = candidates.filter { it.hasCameraExif }
+                if (withCamera.isNotEmpty() && withCamera.size < candidates.size) {
+                    return withCamera to "含相机信息"
+                }
+            }
+
+            // 同等 EXIF 完整度且分辨率一致时，优先保留 HEIF（.heic/.heif/.hevc）而非体积更大的 JPEG
+            narrowByHeifOverJpegSameResolution(candidates)?.let { heifOnly ->
+                return heifOnly to "HEIF格式优先"
+            }
+
+            // 同等 EXIF 完整度下，优先保留文件体积更大的原图（更少二次压缩）
+            val maxBytes = candidates.maxOf { it.sizeBytes }
+            val largest = candidates.filter { it.sizeBytes == maxBytes }
+            if (largest.size < candidates.size) {
+                return largest to "体积最大"
+            }
+            return null
+        }
+
+        /**
+         * 当候选照片分辨率基本一致且同时存在 HEIF 与 JPEG 时，优先保留 HEIF。
+         */
+        private fun narrowByHeifOverJpegSameResolution(candidates: List<PhotoItem>): List<PhotoItem>? {
+            if (candidates.size <= 1) return null
+            val hasHeif = candidates.any { it.isHeifFormat }
+            val hasJpeg = candidates.any { it.isJpegFormat }
+            if (!hasHeif || !hasJpeg) return null
+
+            val maxPx = candidates.maxOf { it.pixelCount }
+            val heifSameRes = candidates.filter { item ->
+                item.isHeifFormat && (maxPx <= 0L || item.pixelCount >= (maxPx * 0.96).toLong())
+            }
+            return if (heifSameRes.isNotEmpty() && heifSameRes.size < candidates.size) {
+                heifSameRes
+            } else {
+                null
+            }
         }
 
         private fun narrowByAlbum(
@@ -788,6 +857,12 @@ class PhotoDedupeEngine(
                     RetentionDimensionType.LOCATION ->
                         comp.thenByDescending { it.hasLocation }
 
+                    RetentionDimensionType.EXIF_RICHNESS ->
+                        comp.thenByDescending { it.exifTagCount }
+                            .thenByDescending { it.hasCameraExif }
+                            .thenByDescending { it.isHeifFormat }
+                            .thenByDescending { it.sizeBytes }
+
                     RetentionDimensionType.ALBUM -> {
                         if (config.preferredAlbums.isNotEmpty()) {
                             comp.thenBy { item ->
@@ -841,6 +916,7 @@ class PhotoDedupeEngine(
 
             return comp
                 .thenByDescending { it.pixelCount }
+                .thenByDescending { it.isHeifFormat }
                 .thenByDescending { it.sizeBytes }
                 .thenBy { it.id }
         }
